@@ -1,0 +1,11 @@
+| scenario                        | baseline       | smartgrep       | speedup | baseline tokens | smartgrep tokens |
+| ------------------------------- | -------------- | --------------- | ------- | --------------- | ---------------- |
+| meta-workspace·rare-literal     | 30104ms killed | 10563ms partial | 2.8×    | 32869           | 2388             |
+| meta-workspace·case-insensitive | 30146ms killed | 10593ms partial | 2.8×    | 26827           | 2272             |
+| meta-workspace·dense-word       | 30105ms killed | 1859ms partial  | 16.2×   | 4812070         | 2742             |
+| docs-tree·regex                 | 9994ms ok      | 3115ms ok       | 3.2×    | 7329            | 1116             |
+| package-tree·literal            | 30098ms killed | 4258ms partial  | 7.1×    | 1544390         | 2551             |
+| project·literal                 | 287ms ok       | 749ms ok        | 0.4×    | 432             | 53               |
+
+Baseline: `rg --json`, 30 s timeout, 20 MB cap, first 250 match records — the shape of several agent CLIs' grep tools.
+smartgrep: default invocation (10 s budget, ranked, budgeted output).

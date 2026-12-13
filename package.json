@@ -1,0 +1,51 @@
+{
+  "name": "smartgrep",
+  "version": "0.1.0",
+  "description": "Agent-first code search over ripgrep: default noise excludes, one streamed pass with honest partial results, relevance ranking, token budgeting. Zero-dependency CLI + agent skill. 面向 AI agent 的代码搜索：砍空间、流式预算、排序输出。",
+  "type": "module",
+  "bin": {
+    "smartgrep": "scripts/smartgrep.mjs"
+  },
+  "scripts": {
+    "test": "node tests/run-tests.mjs",
+    "bench": "node bench/bench.mjs",
+    "doctor": "node scripts/smartgrep.mjs doctor"
+  },
+  "keywords": [
+    "agent",
+    "ai-agent",
+    "code-search",
+    "ripgrep",
+    "grep",
+    "llm",
+    "coding-agent",
+    "cli",
+    "developer-tools",
+    "agent-skill",
+    "claude-code",
+    "search"
+  ],
+  "license": "MIT",
+  "author": "smartgrep contributors",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HowieRuan/smartgrep"
+  },
+  "homepage": "https://github.com/HowieRuan/smartgrep#readme",
+  "bugs": {
+    "url": "https://github.com/HowieRuan/smartgrep/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "scripts/",
+    "SKILL.md",
+    "SKILL.zh.md",
+    "README.md",
+    "README.zh.md",
+    "docs/",
+    "bench/",
+    "tests/"
+  ]
+}
