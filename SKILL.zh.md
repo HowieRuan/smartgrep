@@ -1,13 +1,13 @@
 ---
 name: smartgrep
-description: 面向 agent 的代码/文本搜索 CLI（ripgrep 之上的预算化、流式、排序版）。当需要 grep、搜代码、找符号定义、找文件、搜日志/笔记，或内置 grep 变慢、结果太多、超时、报错时使用。触发词：grep、搜索、搜一下、找一下、在哪定义、在哪个文件、全文检索、search code、find symbol、太久/超时/结果太多。
-whenToUse: 需要在仓库/工作区里做任何文本或代码检索时（含中文文档、JSON、配置、日志）；特别是工作区很大（>1GB 或多项目父目录）、内置 grep 慢或超时、需要结果按相关性排序且控制在上下文预算内、或需要「先文件列表再细节」的两段式检索时。
+description: 面向 AI agent 的代码/文本搜索（ripgrep 之上的查询规划、增量符号索引、可解释排序、诚实覆盖报告、token 预算）。当需要 grep、搜代码、找符号定义、找文件、搜日志/笔记，或内置 grep 变慢、超时、结果太多、报错时使用。触发词：grep、搜索、找定义、找文件、全文检索、超时、结果太多、代码定位。
+whenToUse: 需要在仓库/工作区里做任何文本或代码检索时；尤其是大多项目工作区、重复符号查找、关心完整性、需要相关性排序并控制上下文预算的场景。
 ---
 
-# smartgrep — 给 agent 用的搜索
+# smartgrep v1.1 — 给 agent 用的搜索
 
-内置 `grep` 工具是「一次性全量扫描 + 截断」，在**大工作区**里会慢、会超时、会在遇到坏文件时整体失败，也从不排序。
-`smartgrep` 把搜索拆成三件事：**先砍搜索空间 → 流式收集并按时/按量停 → 按对 agent 有用的信号排序并卡 token 预算**。
+内置 grep 是“一次性全量扫描 + 截断”。smartgrep 补上 agent 通常要临时拼起来的能力：
+**先规划作用域 → 砍噪声 → 单次流式扫描 → 符号索引 → 可解释排序 → 诚实报告覆盖范围**。
 
 CLI（在 skill 目录下运行；`smartgrep` 是同一个文件的别名）：
 
@@ -15,7 +15,7 @@ CLI（在 skill 目录下运行；`smartgrep` 是同一个文件的别名）：
 node scripts/smartgrep.mjs <verb> ...
 ```
 
-`<verb>` 只有五个：`search`（默认，可省略）、`files`、`sym`、`doctor`、`index`。
+动词：`search`（默认）、`files`、`sym`、`plan`、`init`、`index`、`doctor`。
 
 ---
 
@@ -23,113 +23,107 @@ node scripts/smartgrep.mjs <verb> ...
 
 ```
 要找的是…
-├─ 文件/路径/目录名            → smartgrep files <关键词>
-├─ 某函数/类/变量/常量在哪定义   → smartgrep sym <名字>
-├─ 一段文本/代码/日志/配置里出现 → smartgrep search <pattern> [--path <子目录>]
-└─ 不确定关键词                → 先 files 猜路径，再 search
+├─ 文件/路径/目录名             → smartgrep files <query>
+├─ 函数/类/变量在哪定义          → smartgrep sym <name>
+├─ 文本/代码/日志/配置里出现      → smartgrep search <pattern> --path <子目录>
+├─ 不确定哪个项目负责           → smartgrep plan <query>
+└─ 证明某个符号确实不存在        → smartgrep search <name> --thorough --mode files
 ```
 
-**永远先想「范围」再想「正则」**：`--path` 指到具体子项目，比任何 flag 都快 10–100 倍。
+**永远先想范围，再想正则。** `--path` 指对子项目，值 10–100×。
+在 meta-workspace 里先跑 `plan`；它只读元数据，不读内容。
 
 ---
 
-## 1. 五条铁律
+## 1. 七条铁律
 
-1. **必须限域**。在 meta-workspace（多项目父目录）里**永远**加 `--path`（或 `--include '*.py'`）。先跑 `smartgrep doctor` 看它多大：会给出文件数/文本体积/Defender 状态/建议。>5000 文本文件就该限域。
-2. **先 `--mode files` 再 `lines`**（宽泛 pattern 时）。第一轮只要「哪几个文件命中」，第二轮再带 `-C` 看细节，比一次吐出 250 行省 10–50 倍 token。
-3. **看到 `PARTIAL` 要读懂**。`PARTIAL:time budget 10000ms reached` = 只扫了一部分，**结果有效但不完整**。要完整就 `--thorough`（25s）或缩小 `--path`/`--include`。不要把它当成失败原样重跑。
-4. **命中后直接 `read` 对应文件**，不要对同一个 pattern 反复 search。`lines` 输出已经带行号，读文件时省去二次定位。
-5. **不要用 shell 的 `grep`/`rg`/`findstr`**，那会丢掉排序、预算、错误容忍和排除规则；也不要 `| head`/`Select-Object -First N` 截断，用 `--max-files/--budget`。
+1. **大搜索必须限域**：加 `--path` 或 `--include`。不熟悉的工作区先 `doctor` / `plan`。
+2. **看 `complete`/`coverage`，不只看计数**：`complete=false` 答案不 exhaustive；
+   `displayTruncated` 与扫描截断是两回事。
+3. **定义用 `sym`，出现位置用 `search`**：符号索引增量、带覆盖报告；负结果仍建议用 `search` 复核。
+4. **宽 pattern 先 `--mode files`**：确认文件后再加 `-C`。
+5. **命中后直接 `read` 文件**：不要对同一个 pattern 反复搜。
+6. **多文件搜索别用 shell `grep`/`rg`/`findstr`**：会丢掉规划、排序、预算、NUL 安全路径和容错。
+7. **别 `| head`**：用 `--max-files`、`--offset`、`--budget`。
 
 ---
 
 ## 2. 命令速查
 
 ```bash
-# 内容搜索（默认 auto：文件列表 + 每文件若干命中行）
+# 内容搜索
 smartgrep search "TODO\b" --path src --include '*.py'
-
-# 只要文件清单（最省 token，宽泛 pattern 第一轮）
 smartgrep search "retry|backoff" --path . --mode files
-
-# 只要计数（判断哪里最密集）
 smartgrep search "panic" --path . --mode count
-
-# 带上下文（1 个命中时给 3 行上下文最划算）
 smartgrep search "def main" --path . -C 3
+smartgrep search -F "a.b(c)" --path .
+smartgrep search -i "timeout" --path .
+smartgrep search -w "id" --path .
+smartgrep search -U 'BEGIN[\s\S]*?END' --path .
 
-# 精确/忽略大小写/整词/多行
-smartgrep search -F "a.b(c)" --path .            # 纯文本，不走正则
-smartgrep search -i "timeout" --path .           # 忽略大小写
-smartgrep search -w "id" --path .                # 整词
-smartgrep search -U 'BEGIN[\s\S]*?END' --path .  # 多行模式
-
-# 文件/路径
+# 文件/路径（空格=AND，|=OR；--glob 交给 ripgrep）
 smartgrep files webpack --path .
+smartgrep files 'kafka|consumer' --path ~/work
 smartgrep files '*.test.ts' --glob '*.test.ts'
-smartgrep files 'session|auth' --regex
 
-# 符号定义（自动只搜代码扩展名 + 定义行加权）
-smartgrep sym buildArgs
-smartgrep sym buildArgs --lang py
+# 规划 + 符号
+smartgrep plan parseConfig
+smartgrep sym parseConfig
+smartgrep sym parseConfig --kind function --max 10
+smartgrep sym parseConfig --prefix
+smartgrep sym '^parse.*' --regex
+smartgrep sym parseConfig --no-index
 
-# 机器可读（后续用 jq / ConvertFrom-Json 处理）
-smartgrep search "ERROR" --path logs --json
-
-# 环境/工作区体检
+# 配置 / 索引 / 体检
+smartgrep init
+smartgrep index status
+smartgrep index build
+smartgrep index update
+smartgrep index verify
 smartgrep doctor
 ```
 
 ### 常用参数
 
-| 参数 | 用途 | 建议 |
-|---|---|---|
-| `--path` | 搜索根 | **几乎必填**，指到项目/子目录 |
-| `--include` | 白名单 glob，可重复 | 已知语言时用（`'*.py'`），比 `--type` 直观 |
-| `--exclude` | 额外排除（目录名或 glob） | 工作区私有噪声目录 |
-| `--mode` | `auto/files/count/lines/context` | 宽泛 pattern 用 `files` |
-| `-C` | 上下文行 | 命中少时 `-C 3`，命中多时别用 |
-| `--max-files` | 输出文件数（默认 30） | 想让 agent 看到更多就调大 |
-| `--budget` | 输出 token 预算（默认 6000） | 长文档/中文仓库可降到 3000 |
-| `--timeout` | 墙钟预算 ms（默认 10000） | 交互式循环想快：`3000` |
-| `--thorough` | 25s + 更大结果上限 | **要完整性**时才用 |
-| `--max-per-file` | 每文件命中行数（默认 5） | 定位到文件后看细节用 `10` |
-| `-F/-i/-w/-U` | literal/忽略大小写/整词/多行 | 见上 |
-| `--json` | 结构化输出 | 需要程序化处理时 |
+| 参数 | 用途 |
+|---|---|
+| `--path` | 搜索范围；大工作区几乎必填 |
+| `--include` / `--exclude` | 白名单 / 额外排除；安全 deny 始终优先 |
+| `--mode files\|count\|lines\|context` | 输出形态 |
+| `--max-files`、`--offset` | 分页 |
+| `--budget`、`--timeout` | 输出 / 墙钟预算 |
+| `--thorough` | 25s + 更大上限；仍要看 `complete` |
+| `--full-scan` | 关闭 2 MiB 文件大小上限 |
+| `--explain` | 加法分数分量 |
+| `--include-tests` | 关闭测试/ fixture 路径惩罚 |
+| `--json` | 带 coverage 的结构化结果 |
 
 ---
 
-## 3. 真实场景配方（照抄）
+## 3. 真实配方
 
 ```bash
-# ① 某个函数在哪定义/调用
+# 函数在哪定义 / 调用？
 smartgrep sym parse_config --path .
 smartgrep search '\bparse_config\s*\(' --path . --mode files
 
-# ② 某错误信息从哪来（中文也 OK）
-smartgrep search '连不上|ECONNREFUSED|connection refused' --path src
+# 错误信息从哪来？
+smartgrep search 'ECONNREFUSED|connection refused' --path src
 
-# ③ 配置键/环境变量在哪用
+# 配置键 / 环境变量在哪用？
 smartgrep search 'API_TOKEN|WEB_TOKEN' --path . --mode files
 
-# ④ 只看最近的实现（按修改时间排序）
+# 该搜哪个项目？
+smartgrep plan 'rate limit' --path ~/work
+
+# 只看最近的实现
 smartgrep search 'def handle_' --path . --sort mtime --max-files 10
 
-# ⑤ 跨语言找同一概念（先文件，再逐个 read）
-smartgrep search 'rate.?limit' --path . --mode files --max-files 20
+# 证明不存在（完成声明必须 complete=true）
+smartgrep search 'myOldFunction' --path . --thorough --mode files --json
 
-# ⑥ 从大工作区里定位项目（父目录有几十个仓库）
-smartgrep files 'kafka|consumer' --path ~/work       # 先找路径
-smartgrep search 'enableAutoCommit' --path ~/work/svc-order   # 再钻进去
-
-# ⑦ 搜日志（日志目录默认被排除，要显式指到文件/目录）
-smartgrep search 'timeout' --path ./logs --include '*.log' --timeout 5000
-
-# ⑧ 全部搜完（确认某符号确实不存在）
-smartgrep search 'myOldFunction' --path . --thorough --mode files
-
-# ⑨ 只要 JSON 给下一步程序处理
-smartgrep search 'TODO' --path . --json | jq -r '.files[].path'
+# 翻页
+smartgrep search 'TODO' --path . --mode files --offset 50 --max-files 50
 ```
 
 ---
@@ -137,82 +131,94 @@ smartgrep search 'TODO' --path . --json | jq -r '.files[].path'
 ## 4. 读懂输出
 
 ```
-smartgrep: 32 files / 46 matches · 3.84s
-src\parser.py  ×3            ← 文件名  +  命中行数
-  12: def parse_config(...)   ← 12 = 行号；`:` 命中行，`-` 上下文行
+smartgrep: 32 files / 46 matches · 1.2s
+src\parser.py  ×3  [1 def]  [score=87 density+12 basename+45 definition+10 ...]
+  12: def parse_config(...)
   88: ...
-config.yaml  ×1  [1 def]      ← [1 def] = 这一行像「定义行」，可信度高
-… 12 more files not shown     ← 输出被 max-files/budget 截断
-hint: …                       ← 工具给下一步的建议，照着做
+… 12 more files not shown
+hint: ...
 ```
 
-- `PARTIAL:…`：**没扫完**。有效但别当完整结论；需要完整用 `--thorough` 或缩范围。
-- `×5+`：该文件命中 ≥5 行（每文件上限 5），`+` 表示被截断。
-- `N unreadable paths skipped`：有文件读不了（锁/坏软链），**其余结果仍然有效**——这是特性，不是失败。
-- 退出码：`0` 一切正常（含无命中/部分结果）；`2` 参数或正则错误；`3` 找不到 rg。
+- `PARTIAL:…`：扫描提前停，有效但不完整。
+- `INCOMPLETE:…`：扫描完成，但部分路径不可读。
+- `complete=true`：扫描完成且没有不可读路径。
+- `displayTruncated=true`：扫描完成，渲染被截断。
+- `×5+`：达到每文件上限，`countCapped=true`。
+- `[N def]`：命中行像定义。
+- `scoreParts`：所有分量之和 = `score`。
+- 退出码：`0` 正常（含无命中/部分结果）；`2` 参数/正则/配置错误；`3` 找不到 rg。
 
 ---
 
-## 5. 大工作区
+## 5. 符号索引契约
 
-- **meta-workspace**（多项目父目录、数 GB）不要不带 `--path` 直接搜：无域内容搜索可能要 20–60s，默认 10s 预算会返回 `PARTIAL`。正确姿势：
-  ```bash
-  smartgrep doctor                                   # 先看体量
-  smartgrep search 'xxx' --path ./subproject         # 指到子项目
-  smartgrep search 'xxx' --path . --include '*.py'   # 或限定语言
-  ```
-- 常驻噪声目录用 `.smartgrep/ignore` 一处配置（每行一个 glob，`#` 注释），放在 `--path` 根目录下：
-  ```
-  # <workspace>/.smartgrep/ignore
-  vendor-mirror
-  build-output
-  node_modules
-  ```
-- **Windows Defender / 杀软**：实时保护会让「每文件打开」变贵（某些机器上每个进程启动就要 ~250ms）。管理员一次性排除可显著加速：
-  `Add-MpPreference -ExclusionPath "<workspace>"`（`doctor` 会提示当前状态）。
-- 已知这类查询必须限域：`function`、`TODO`、`import`、`test`、`error` 等高频词。
+```bash
+smartgrep index build --path .
+smartgrep sym parseConfig --kind function
+smartgrep index verify --path .     # SHA-256，只读
+```
+
+- 当前文件列表始终来自 ripgrep，新增文件不会隐形。
+- 修改/新增文件重解析，删除文件剪枝。
+- policy hash 覆盖版本、root、索引上限、hidden/ignore/follow、excludes、config root、默认 deny。
+- 查询级 `--include/--exclude/--hidden/--no-ignore/--follow/--type` 会禁用索引，走实时搜索。
+- 超时 / 文件上限 / 不可读 / 缓存损坏 → 实时回退。
+- coverage 明确 `semantic:"lexical-heuristic"`、`verification:"metadata"`。
+- 索引负结果是**候选**，不是“不存在”的证明。
 
 ---
 
-## 6. 为什么它更快（也是为什么不建议自己写 flag）
+## 6. 配置与大工作区
 
-1. **先砍搜索空间**：默认排除 `node_modules/.git/dist/build/.venv/__pycache__/vendor...`、锁文件、sourcemap、压缩产物、二进制/媒体/数据库扩展名，再加 `--max-filesize 2M`（stat 级过滤，不读内容）。在参考工作区里，30GB 中真正可读文本只有 ~0.9GB / 4.9 万文件——这一层就省掉 20s+ 的无效 I/O。
-2. **一次 ripgrep 流式扫描**：输出边到边解析（默认走 plain text 流，比 `--json` 小 2.4×、解析快约 18×），达到候选数/字节/墙钟任一上限立刻 kill 子进程并**保留已得结果**，绝不「超时=全丢」。宽泛 pattern 常在 1–2s 内主动收敛。
-3. **排序 + token 预算**：路径/文件名相关、代码>文档、定义行加权、测试/生成物/深路径降权、近期修改加权；按 6000 token 预算输出，不把上下文塞满。
-4. **错误容忍**：ripgrep 遇坏文件会 exit 2，naive wrapper 会当成失败丢弃全部结果；smartgrep 把 exit 2 当「部分成功」继续用 stdout。
-5. **不做索引的原因**：内容索引要全量读一遍建库、要维护失效、缺失时会**静默漏结果**（对 agent 是最坏的失败模式）。本机文本只有 ~1GB，流式+限域已经够快；索引留作 roadmap（见 `docs/DESIGN.md`）。
-   向量/HNSW/DiskANN 同理：语义召回对「精确符号/字符串」不是更优解，还要 key 和生命周期；`smartgrep` 选择 **精确 + 排序**，语义需求交给 read/理解阶段。
+`smartgrep init` 仅在缺失时创建 `.smartgrep/config.json` + `ignore`。
+优先级：**CLI > 最近项目配置 > 默认值**。
+
+```
+# <workspace>/.smartgrep/ignore
+vendor-mirror
+build-output
+*.generated.ts
+```
+
+Windows Defender 实时保护会让每次文件打开变贵；`doctor` 会报告状态。
+管理员一次性排除：
+
+```powershell
+Add-MpPreference -ExclusionPath "<workspace>"
+```
+
+高频词必须限域：`function`、`TODO`、`import`、`test`、`error`。
 
 ---
 
 ## 7. 反模式
 
-| 反模式 | 为什么错 | 改为 |
-|---|---|---|
-| `smartgrep search '.*'` / 超宽 alternation | 匹配一切，必然 PARTIAL | 具体 pattern，或先 `--mode files` |
-| 在 meta-workspace 根上直接搜 | 数 GB 的 I/O | `--path` 到子项目 |
-| `PARTIAL` 后原样重跑 | 只会再等一轮 | `--thorough` 或缩 `--path/--include` |
-| 用 `\b` 匹配中文 | 中文没有 word boundary | 直接写中文串 |
-| 用 `.` 当字面量 | `.` 是正则通配 | `-F` 或 `\.` |
-| 搜到文件后不读、继续换 pattern 搜 | 浪费轮次 | 直接 `read` 该文件 |
-| 用 shell `grep`/`Select-String` | 无排除/排序/预算 | 本工具 |
-| 把 grep 结果整段贴进上下文 | 挤爆窗口 | `--max-files 10 --budget 3000` |
+| 反模式 | 改为 |
+|---|---|
+| meta-workspace 根上无域搜索 | 先 `plan`，再 `--path` |
+| 把 `0 files` 当成不存在证明 | 看 `complete`；用 `--thorough` / 实时搜索 |
+| `PARTIAL` 后原样重跑 | 缩范围或提高预算 |
+| 用 `\b` 匹配中文 | 直接搜字面量 |
+| 用 `.` 当字面量 | `-F` 或 `\.` |
+| 搜到后不读、继续换 pattern | `read` 命中文件 |
+| shell grep / `Select-String` | smartgrep |
+| 整段 grep 输出贴进上下文 | `--max-files 10 --budget 3000` |
 
 ---
 
-## 8. 何时用内置 `grep` 而不是它
+## 8. 何时用内置 grep
 
-- 单文件/极小目录、要的是「就是这几行」：内置 grep 够用。
-- 需要 `-A/-B/-C` 以外的 rg 高级特性（`--pre`、压缩搜索、`--type-add` 自定义）且只有你知道怎么配：直接用 `rg`。
-- 其余**一切多文件/大工作区检索**，用 `smartgrep`。
+- 单文件/极小目录，只要几行。
+- 你自己知道怎么配的高级 rg 参数（`--pre`、压缩搜索、自定义 `--type-add`）。
+- 其它情况 → smartgrep。
 
 ## 9. 排障
 
 ```bash
-smartgrep doctor                                          # rg 路径、工作区规模、Defender、ignore 配置
-smartgrep search x --path . --json                        # 出错时 json 里有 {ok:false,error:{code,message},hint}
-SMARTGREP_RG=/path/to/rg node scripts/smartgrep.mjs ...   # 指定 rg
-SMARTGREP_DEBUG=1 node scripts/smartgrep.mjs ...          # 打印真实 argv
+smartgrep doctor
+smartgrep search x --path . --json
+SMARTGREP_RG=/path/to/rg node scripts/smartgrep.mjs ...
+SMARTGREP_DEBUG=1 node scripts/smartgrep.mjs ...
 ```
 
-源码/设计/评测：`README.zh.md`、`docs/DESIGN.md`、`docs/RESEARCH.md`、`bench/`。
+源码 / 评审 / 基准：`README.zh.md`、`docs/V1.1-REVIEW.md`、`docs/DESIGN.md`、`bench/`。

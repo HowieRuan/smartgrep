@@ -1,93 +1,80 @@
-# smartgrep
+# smartgrep v1.1
 
-**Agent-first code search over ripgrep.** One command that beats a plain
-`rg --json` wrapper at the thing agents actually do: finding the right few files
-in a huge, messy workspace — fast, without flooding the context window, and
-without failing on a single unreadable file.
+**Planned, provenance-first code search over ripgrep.** Find the right files in a
+large, messy workspace without flooding the model's context, without timing out
+on one unreadable file, and without pretending a capped result is exhaustive.
 
-**English** · [中文](README.zh.md) · [Design](docs/DESIGN.md) · [Research](docs/RESEARCH.md) · [Skill](SKILL.md)
+**English** · [中文](README.zh.md) · [v1.1 review](docs/V1.1-REVIEW.md) · [Design](docs/DESIGN.md) · [Research](docs/RESEARCH.md) · [Skill](SKILL.md)
+
+> **v1.0.0 is frozen and read-only.** v1.1 lives on the `v1.1` branch and is
+> tagged `v1.1.0`. The immutable baseline remains at `v1.0.0` (`421d0d2`).
 
 ```
+smartgrep plan parseConfig                       # recommend a scope first
+smartgrep sym parseConfig --kind function        # indexed definition lookup
 smartgrep search "retry|backoff" --path src --mode files
-smartgrep sym parseConfig
-smartgrep files middleware
-smartgrep search 'api[_-]?key' --path notes -C 2
+smartgrep files 'kafka|consumer' --path ~/work   # path search, OR groups
+smartgrep search 'api[_-]?key' --path notes -C 2 --explain
 ```
 
-It ships as a single zero-dependency Node script **and** as an agent skill
-(`SKILL.md` / `SKILL.zh.md`) that teaches the agent when to use which mode.
+Zero dependencies. Node ≥ 18 + any ripgrep binary (auto-detected, or set
+`SMARTGREP_RG`). Ships as a CLI **and** a bilingual agent skill.
 
 ---
 
-## Why
+## Why v1.1
 
-Built after instrumenting a real agent session: 364 grep calls, p50 397 ms,
-**p95 7.8 s, 8 calls hitting the 30 s hard timeout, 13 outright failures** — in
-a 30 GB / ~190k-file multi-project workspace. The failures were not exotic:
+v1.0 established the right foundation: cut noise, stream one ripgrep pass, keep
+partial results, rank files, budget output. A full review then found 21 concrete
+defects and several contract gaps. v1.1 fixes them and adds four practical
+capabilities:
 
-| what a naive `rg` wrapper does | consequence |
+| capability | agent workflow before → after |
 |---|---|
-| treats ripgrep exit code 2 as failure | one locked file or broken junction discards **all** matches |
-| caps stdout at 20 MB | a broad pattern becomes `output overflow` instead of a result |
-| kills at 30 s | the timeout throws away every partial match |
-| searches `node_modules`, `.git`, PDFs, DBs, caches | 20–60 s spent on bytes that cannot contain the answer |
-| returns directory order | the 250 matches the model sees may be the worst 250 |
-| has no output budget | millions of tokens for a one-word query |
+| **Truth / coverage contract** | “0 results” or capped counts could be mistaken for exhaustive answers → every verb reports `complete`, `partial`, `partialReason`, `coverage`, observed counts, display truncation and errors |
+| **Query planner** | guess a sub-project or scan a meta-workspace → `plan` ranks scopes using metadata only and returns the next command |
+| **Incremental symbol index** | `sym` rescanned all occurrences → verified definition postings, cold/warm states, SHA-256 verification and live fallback |
+| **Explainable ranking** | opaque score, ASCII-only path heuristics, incomplete metadata → additive `scoreParts`, CJK tokens, deterministic ties, correct mtime/size collection |
 
-smartgrep fixes each at the layer where it is cheap:
+Additional fixes include NUL-delimited transports, strict glob precedence,
+config discovery, secure rg caching, signal/deadline handling, typed invalid
+file-type errors, exact count-cap semantics, and read-only `status`/`plan`/`search`.
 
-1. **Cut the search space before reading.** Default deny-lists for
-   dependency/build/VCS/cache dirs, binary/media/data extensions, lockfiles,
-   source maps, minified bundles + a `--max-filesize` stat filter. On the
-   reference workspace this leaves **0.9 GB of text in 49k files** out of 30 GB,
-   and removes most of the per-file `open()` cost that dominates large scans.
-2. **One ripgrep process, streamed.** Output is parsed line-by-line and the
-   child is killed when a candidate/byte/time budget is spent. Partial results
-   are returned and marked `partial: true` with a reason — never silently lost.
-3. **Rank, don't dump.** Path/basename relevance, code-over-docs, definition-hit
-   boost, penalties for tests/generated/vendored/very deep paths, recency.
-4. **Budget the output.** Grouped by file, truncated lines, token budget
-   (default ~6k), and hints that tell the model what to do next.
+Full analysis: [`docs/V1.1-REVIEW.md`](docs/V1.1-REVIEW.md).
 
 ---
 
 ## Benchmark
 
-Real query shapes observed in agent logs, same machine, warm disk cache. Run it
-yourself: `SMARTGREP_BENCH_ROOT=<workspace> node bench/bench.mjs`.
+Process-cold / OS-warm; 10 measured runs after 2 warmups; each run is a new
+process. Immutable v1.0 vs v1.1 on identical inputs.
 
-| scenario | baseline (rg --json, 30 s, 20 MB) | smartgrep (10 s budget) | speedup | baseline tokens | smartgrep tokens |
-|---|---|---|---|---|---|
-| multi-project workspace, rare literal | 30.1 s killed | 10.6 s partial | 2.8× | 33k | 2.4k |
-| same workspace, case-insensitive | 30.1 s killed | 10.6 s partial | 2.8× | 27k | 2.3k |
-| same workspace, very common word | 30.1 s killed | **1.9 s** partial | **16×** | 4.8M | 2.7k |
-| large notes tree, alternation regex | 10.0 s | 3.1 s | 3.2× | 7.3k | 1.1k |
-| large installed package tree | 30.1 s killed | 4.3 s partial | 7.1× | 1.5M | 2.6k |
-| small project dir (honest regression) | 287 ms | 749 ms | 0.4× | 432 | 53 |
+| scenario | v1.0 | v1.1 | interpretation |
+|---|---|---|---|
+| small project search | ~753 ms median | ~749 ms median | within process-start noise; target retained |
+| 1,000-file symbol lookup | ~1,501 ms median | ~819 ms warm / ~1,383 ms cold build | warm index faster; build reported separately |
+| planner, 100 files / 3 scopes | — | ~791 ms, correct scope, 0 content reads | prevents expensive unscoped searches |
+| large workspace dense word | ~1,277 ms median | ~1,327 ms median | no material regression; both honestly partial |
+| symbol index size | — | ~72 KB / 1,000 files | small enough for a local cache |
 
-*The small-project row is real: ~0.6 s is the floor for any external CLI on the
-reference machine (Node start + ripgrep spawn), so for a single small directory
-the built-in grep is fine — the skill says so.* Methodology:
-[`bench/bench.mjs`](bench/bench.mjs), analysis: [`docs/DESIGN.md`](docs/DESIGN.md).
-
-The two numbers worth staring at: **1.9 s vs 30.1 s** on a common word, and
-**4,800,000 → 2,700 tokens**. This is not "a faster ripgrep"; it is "the agent
-stops paying for results it will never read".
+Exact numbers and p95: [`bench/v1.1-comparison.md`](bench/v1.1-comparison.md).
+The small-project row is intentionally not hidden: on slow-AV machines, Node +
+ripgrep process startup dominates tiny searches, so the built-in grep remains
+the right tool for single-file trivia.
 
 ---
 
 ## Quick start
 
-Requires **Node ≥ 18** and any ripgrep binary (auto-detected from `PATH`, a
-packaged `@vscode/ripgrep`, Codex's vendored `rg`, or `SMARTGREP_RG`).
-
 ```bash
-git clone https://github.com/HowieRuan/smartgrep
+git clone -b v1.1 https://github.com/HowieRuan/smartgrep
 cd smartgrep
-node scripts/smartgrep.mjs doctor         # check rg + workspace shape
+node scripts/smartgrep.mjs doctor
+node scripts/smartgrep.mjs plan parseConfig
+node scripts/smartgrep.mjs sym parseConfig
 node scripts/smartgrep.mjs search TODO --path .
-node tests/run-tests.mjs                  # 19 tests
-node bench/bench.mjs                      # benchmark harness
+node tests/run-tests.mjs                  # 44 tests
+node bench/compare.mjs                    # see required env vars in the file
 ```
 
 Install as a command:
@@ -99,17 +86,15 @@ npm link        # global `smartgrep`
 
 ### As an agent skill
 
-`SKILL.md` (English) and `SKILL.zh.md` (中文) are written for
-Claude Code–style skill loaders (YAML frontmatter + instructions). Copy
-the directory to your agent's skills folder:
+`SKILL.md` (English) / `SKILL.zh.md` (中文) follow Claude Code-style skill
+loaders. Copy the directory to your agent's skills folder:
 
 ```bash
-cp -r . ~/.claude/skills/smartgrep        # Claude Code / compatible agents
-cp -r . <harness-home>/data/skills/smartgrep   # harness with a global skills dir
+cp -r . ~/.claude/skills/smartgrep
+cp -r . <harness-home>/data/skills/smartgrep
 ```
 
-and tell the agent: *"use smartgrep instead of grep"* — the skill contains the
-decision tree, query recipes and anti-patterns.
+Then tell the agent: *"use smartgrep instead of grep"*.
 
 ---
 
@@ -117,79 +102,115 @@ decision tree, query recipes and anti-patterns.
 
 | verb | purpose |
 |---|---|
-| `search <pattern>` | content search (default verb) |
-| `files <query>` | find files by path/name — 10–100× cheaper than content search |
-| `sym <symbol>` | definition lookup (code extensions + definition-line boost) |
-| `doctor` | ripgrep resolution, workspace size, Defender status, config hints |
-| `index status\|build` | inspect search configuration (no content index by design) |
+| `search <pattern>` | streamed content search with ranking + budgets |
+| `files <query>` | path/name search; whitespace=AND, `|`=OR; `--glob` delegates to rg |
+| `sym <symbol>` | incremental definition index with kind/prefix/regex/max filters |
+| `plan [query]` | metadata-only scope recommendation + next command |
+| `init` | create `.smartgrep/config.json` and `ignore` if absent |
+| `index status\|build\|update\|verify` | real index lifecycle; `verify` uses SHA-256 |
+| `doctor` | rg resolution, workspace shape, Defender, config, index, planner |
 
-Frequently used flags: `--path`, `--include '*.py'`, `--exclude dir`,
-`--mode auto\|files\|count\|lines\|context`, `-C`, `-F`, `-i`, `-w`, `-U`,
-`--max-files`, `--max-per-file`, `--budget`, `--timeout`, `--thorough`, `--json`,
-`--stats`. Full list: `smartgrep help`.
-
-Machine-readable output (`--json`) is designed for follow-up tooling:
+### Truth contract
 
 ```json
 {
-  "ok": true, "partial": false, "elapsedMs": 861,
-  "counts": { "files": 32, "matches": 46, "countsCapped": false },
-  "files": [{ "path": "...", "rel": "...", "count": 3, "score": 87,
-              "defHits": 1, "lines": [{ "n": 47, "text": "...", "context": false }] }],
-  "hints": []
+  "complete": true,
+  "partial": false,
+  "coverage": {
+    "scanComplete": true,
+    "complete": true,
+    "observedCounts": true,
+    "errors": 0,
+    "displayTruncated": false,
+    "offsetFiles": 0,
+    "budgetApproximate": true
+  }
 }
 ```
+
+- `complete=false` means the answer is not exhaustive.
+- `displayTruncated=true` means the scan completed but the rendered page was cut.
+- `observedCounts=true` means counts describe observed candidates, not a total.
+- Budget kills are never misreported as unreadable files.
+
+### Config
+
+`smartgrep init` creates:
+
+```json
+{
+  "version": 1,
+  "search": {
+    "maxFileSize": "2M",
+    "timeoutMs": 10000,
+    "maxFiles": 30,
+    "maxCandidates": 300,
+    "budget": 6000,
+    "testPenalty": 18
+  },
+  "index": { "enabled": true, "maxFileSize": "512K", "maxFiles": 20000 },
+  "include": [],
+  "exclude": []
+}
+```
+
+Precedence: **CLI > nearest project config > defaults**. Unknown keys warn;
+invalid values fail with `EBADCONFIG`. `init` never overwrites existing files.
+
+### Symbol index
+
+```bash
+smartgrep index build --path .
+smartgrep sym parseConfig --kind function --max 10
+smartgrep sym parseConfig --prefix
+smartgrep sym '^parse.*' --regex
+smartgrep index verify --path .       # SHA-256, read-only
+smartgrep sym parseConfig --no-index  # live-search fallback
+```
+
+The index is lexical and incremental. It reports coverage, policy hash,
+generation, excluded files and verification mode. It is a candidate accelerator,
+not a parser: negative answers recommend verification with `search`.
 
 ---
 
 ## Design in one screen
 
-* **Search space first** — deny-lists + `--max-filesize` + optional
-  `.smartgrep/ignore` per workspace.
-* **One streamed pass** — kill on candidate/byte/deadline budget, keep partials.
-* **Plain text transport** — `--heading -n --max-columns` is 2.4× smaller and
-  ~18× cheaper to parse than `--json`, and is the only printer where line
-  truncation actually applies.
-* **Ranking** — signals documented in [`docs/DESIGN.md`](docs/DESIGN.md) §2.3.
-* **Honest failure semantics** — exit 2 = "some paths unreadable, results still
-  valid"; timeout = `partial`, not error; bad regex = typed error + hint;
-  typos in `--path` fail loudly instead of looking like "no matches".
-* **No content index, no embeddings** — an index costs a full read to build,
-  needs a lifecycle, and fails silently when stale. With 0.9 GB of text,
-  streaming + scoping is faster to a correct answer. Cost model and the
-  trigram/Bloom/HNSW analysis: [`docs/DESIGN.md`](docs/DESIGN.md) §3.
+- **Search space first** — safety denies + size cap + config/ignore.
+- **NUL-delimited transport** — unambiguous paths, colons, numeric names,
+  newlines, CRLF and invalid UTF-8.
+- **One streamed pass** — candidate/record/byte/deadline budgets; partials kept.
+- **Plan before scan** — project markers + path tokens + code density.
+- **Index only symbols** — mtime/ctime + SHA-256, policy hash, atomic writes,
+  corrupt-cache recovery, live fallback.
+- **Explainable ranker** — additive components, CJK, deterministic ties.
+- **No embeddings by default** — exact search must not fail silently.
 
-Survey of what other agents do (Claude Code tool schema, Gemini CLI source,
-Codex's vendored rg, OpenCode, ast-grep, zoekt, ctags, aider repo-map, MCP
-servers) and what was adopted/rejected: [`docs/RESEARCH.md`](docs/RESEARCH.md).
+Details: [`docs/DESIGN.md`](docs/DESIGN.md), [`docs/V1.1-REVIEW.md`](docs/V1.1-REVIEW.md).
 
 ---
 
-## Limitations (please read before filing a bug)
+## Limitations
 
-* **Partial means partial.** A `PARTIAL` result is a valid prefix, not the
-  complete answer; use `--thorough` / narrower `--path` when completeness
-  matters.
-* **Fixed process cost.** On machines where spawning a process is slow
-  (AV/EDR can make it ~250 ms), small searches cannot beat an in-process grep.
-  A persistent server mode is the roadmap answer.
-* **Substring semantics are line-oriented.** Counting is per matching line.
-* **No semantic search.** "Where is retry logic handled" is a job for the
-  ranking + reading phase, not for this tool. Use it to find *candidates*.
-* `--json` is only used for multiline/single-file searches internally; the JSON
-  *output* flag is for consumers, not the transport.
+- **Partial means partial.** Use `--thorough`, a narrower `--path`, or inspect
+  `coverage` before drawing exhaustive conclusions.
+- **Token budget is approximate** and always admits at least one file.
+- **Symbol extraction is lexical**, not a full parser; unsupported syntax can
+  miss definitions. Negative answers are candidates, not proof of absence.
+- **Fixed process cost** remains on slow-AV machines; a daemon/in-process plugin
+  is future work.
+- **Newline-containing paths** are handled by NUL transports; the heading parser
+  uses the standard blank-line file separator, so pathological filenames with
+  embedded blank lines should use `--json`-backed single-file/multiline mode.
+- No semantic search, full-content index, result cache or learned ranking yet.
 
 ## Roadmap
 
-1. `smartgrep serve` — persistent daemon (removes ~0.5 s/query on slow-spawn
-   machines, enables a warm manifest and cross-session cache).
-2. Symbol index (ctags-lite, incremental by mtime) for O(1) `sym` lookups.
-3. AST scope expansion — return the enclosing function/class per hit instead of
-   ±N lines (grep-ast / probe style).
-4. Optional trigram/Bloom prefilter behind `--index`, with explicit coverage
-   reporting so it can never silently under-report.
-5. In-process plugin for agent runtimes (ship the same ranker as the built-in
-   grep tool instead of an external CLI).
+1. Persistent daemon / in-process plugin.
+2. Sharded symbol index for very large monorepos.
+3. AST scope expansion with optional tree-sitter.
+4. Exact-realpath dedup, then verified result cache.
+5. Explicit open-file feedback as a bounded tie-breaker.
 
 ## License
 
@@ -197,11 +218,9 @@ MIT. Built on [ripgrep](https://github.com/BurntSushi/ripgrep) (Unlicense/MIT).
 
 ## Acknowledgements
 
-The design stands on the shoulders of: ripgrep's docs/issues, Claude Code's
-public Grep tool schema, Gemini CLI's `ripGrep.ts`, Codex's vendored rg,
-OpenCode, [ast-grep](https://github.com/ast-grep/ast-grep),
-[comby](https://github.com/comby-tools/comby),
-[zoekt](https://github.com/sourcegraph/zoekt),
+ripgrep's docs/issues, Claude Code's public Grep schema, Gemini CLI's
+`ripGrep.ts`, Codex's vendored rg, OpenCode, [ast-grep](https://github.com/ast-grep/ast-grep),
+[comby](https://github.com/comby-tools/comby), [zoekt](https://github.com/sourcegraph/zoekt),
 [universal-ctags](https://github.com/universal-ctags/ctags),
 [aider's repo-map](https://aider.chat/docs/repomap.html) and
 [probe](https://github.com/probelabs/probe).

@@ -68,25 +68,52 @@ function resolveRg() {
 
 const RG = resolveRg();
 
-function spawnCapture(bin, args, { timeoutMs, maxBytes, cwd }) {
+function spawnCapture(bin, args, { timeoutMs, maxBytes, cwd, maxMatches = BASELINE_MAX_MATCHES }) {
   return new Promise((resolve) => {
     const started = Date.now();
     const child = spawn(bin, args, { cwd, windowsHide: true });
-    let stdout = '';
-    let bytes = 0;
-    let capped = false;
+    let retained = '';
+    let pending = '';
+    let rawBytes = 0;
+    let matchCount = 0;
+    let headCapped = false;
+    let byteCapped = false;
     const timer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
-      bytes += Buffer.byteLength(chunk, 'utf8');
-      if (stdout.length < maxBytes) stdout += chunk;
-      if (bytes > maxBytes) { capped = true; try { child.kill(); } catch { /* ignore */ } }
+      rawBytes += Buffer.byteLength(chunk, 'utf8');
+      pending += chunk;
+      let idx;
+      while ((idx = pending.indexOf('\n')) >= 0) {
+        const line = pending.slice(0, idx);
+        pending = pending.slice(idx + 1);
+        retained += line + '\n';
+        if (line.startsWith('{"type":"match"')) matchCount += 1;
+        if (matchCount >= maxMatches) {
+          headCapped = true;
+          try { child.kill(); } catch { /* ignore */ }
+          return;
+        }
+      }
+      if (rawBytes > maxBytes) {
+        byteCapped = true;
+        try { child.kill(); } catch { /* ignore */ }
+      }
     });
     child.stderr.on('data', () => {});
-    child.on('error', () => { clearTimeout(timer); resolve({ ms: Date.now() - started, status: 'spawn-error', stdout: '', bytes, capped }); });
+    child.on('error', () => { clearTimeout(timer); resolve({ ms: Date.now() - started, status: 'spawn-error', stdout: retained, rawBytes, bytes: retained.length, capped: true }); });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      resolve({ ms: Date.now() - started, status: signal ? 'killed' : code === 0 ? 'ok' : code === 1 ? 'no-match' : 'error', stdout, bytes, capped });
+      if (!headCapped && !byteCapped && pending) retained += pending;
+      resolve({
+        ms: Date.now() - started,
+        status: signal ? 'killed' : code === 0 ? 'ok' : code === 1 ? 'no-match' : 'error',
+        stdout: retained,
+        rawBytes,
+        bytes: Buffer.byteLength(retained, 'utf8'),
+        capped: headCapped || byteCapped,
+        headCapped,
+      });
     });
   });
 }
@@ -113,10 +140,11 @@ async function runBaseline(scenario) {
   return {
     tool: 'baseline',
     ms: capture.ms,
-    status: capture.capped ? 'output-capped' : capture.status,
+    status: capture.headCapped ? 'head-capped' : capture.capped ? 'output-capped' : capture.status,
     files: files.size,
     matches,
     bytes: capture.bytes,
+    rawBytes: capture.rawBytes,
     tokensEst: Math.ceil(capture.bytes / 4.2),
     partial: capture.status === 'killed' || capture.capped,
   };

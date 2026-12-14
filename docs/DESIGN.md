@@ -7,6 +7,14 @@ drive, 32-core AMD CPU, Windows Defender real-time protection on, Node 24, a
 
 The short version: **ripgrep is not slow; the way agents call it is.**
 
+> **v1.1 addendum.** The original v1.0 design below is preserved as the
+> historical rationale. v1.1 adds a truth/coverage contract, NUL-delimited
+> transports, nearest-project config, a metadata-only query planner, an
+> incremental lexical symbol index, explainable ranking and a hardened process
+> lifecycle. The complete defect-by-defect review and acceptance report is in
+> [`V1.1-REVIEW.md`](V1.1-REVIEW.md); benchmark methodology and results are in
+> [`../bench/v1.1-comparison.md`](../bench/v1.1-comparison.md).
+
 ---
 
 ## 1. Measurements that drove the design

@@ -6,6 +6,10 @@ checked against primary sources locally or in the upstream repo, otherwise
 they are attributed and treated as directional.
 
 > 中文摘要见文末（Summary in Chinese at the end）。
+>
+> **v1.1 note:** the survey below informed the original design. v1.1's planner,
+> symbol index and coverage contract are evaluated in
+> [`V1.1-REVIEW.md`](V1.1-REVIEW.md).
 
 ## 1. Claude Code
 

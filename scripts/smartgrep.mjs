@@ -40,9 +40,31 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
+import {
+  discoverWorkspaceConfig, applyWorkspaceConfig, initWorkspace,
+  configPath, CONFIG_VERSION,
+} from './lib/config.mjs';
+import { planScope } from './lib/planner.mjs';
 
-const VERSION = '0.1.0';
+const VERSION = '1.1.0';
 const IS_WIN = process.platform === 'win32';
+
+let symbolIndexModulePromise = null;
+async function getSymbolIndexModule() {
+  if (!symbolIndexModulePromise) symbolIndexModulePromise = import('./lib/symbol-index.mjs');
+  return symbolIndexModulePromise;
+}
+
+// Policy hashes need determinism, not cryptography; keeping this tiny hash in
+// the entry module avoids loading crypto/zlib on ordinary search invocations.
+function stableHash(text) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
 
 // ---------------------------------------------------------------------------
 // Language / noise tables
@@ -169,6 +191,13 @@ function truncate(text, n) {
 
 function byteLen(text) { return Buffer.byteLength(text, 'utf8'); }
 
+/** Strip terminal-control sequences from human-facing output (JSON keeps data). */
+function sanitizeDisplay(text) {
+  return String(text)
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+}
+
 /** Rough token estimate: CJK costs more per byte than Latin code. */
 function estimateTokens(text) {
   const bytes = byteLen(text);
@@ -183,7 +212,12 @@ function relTo(root, absPath) {
   return rel;
 }
 
-function normalizeSlashes(p) { return p.replace(/\\/g, '/'); }
+function normalizeSlashes(p) { return IS_WIN ? p.replace(/\\/g, '/') : p; }
+
+function shellQuote(value) {
+  const text = String(value);
+  return IS_WIN ? `'${text.replace(/'/g, "''")}'` : `'${text.replace(/'/g, "'\\''")}'`;
+}
 
 function globBaseName(pattern) {
   const norm = normalizeSlashes(pattern);
@@ -248,6 +282,7 @@ class CliError extends Error {
 // ---------------------------------------------------------------------------
 
 let rgCache;
+let interrupted = false;
 
 function tryRgCandidate(candidate) {
   if (!candidate) return null;
@@ -277,22 +312,67 @@ function expandPlatformPackageDirs(scopeDir) {
   return out;
 }
 
+function rgCacheDir() {
+  return IS_WIN
+    ? path.join(process.env.LOCALAPPDATA || os.homedir(), 'smartgrep', 'cache')
+    : path.join(os.homedir(), '.cache', 'smartgrep');
+}
+
+function safeRegularFile(file) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    if (!IS_WIN && typeof process.getuid === 'function' && st.uid !== process.getuid()) return null;
+    return st;
+  } catch { return null; }
+}
+
+function ensurePrivateDir(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (!IS_WIN && typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    return true;
+  } catch { return false; }
+}
+
+function readRgCache(file) {
+  const st = safeRegularFile(file);
+  if (!st) return null;
+  try {
+    const cached = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!cached || typeof cached.bin !== 'string' || !path.isAbsolute(cached.bin)) return null;
+    const binSt = fs.statSync(cached.bin);
+    if (!binSt.isFile()) return null;
+    if (cached.binSize != null && cached.binSize !== binSt.size) return null;
+    if (cached.binMtimeMs != null && cached.binMtimeMs !== binSt.mtimeMs) return null;
+    return cached;
+  } catch { return null; }
+}
+
+function writeRgCache(file, hit) {
+  try {
+    if (!path.isAbsolute(hit.bin)) return;
+    const binSt = fs.statSync(hit.bin);
+    const payload = { ...hit, binSize: binSt.size, binMtimeMs: binSt.mtimeMs };
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    try { fs.renameSync(tmp, file); } catch { fs.copyFileSync(tmp, file); fs.unlinkSync(tmp); }
+  } catch { /* cache is best effort */ }
+}
+
 /** Locate a ripgrep binary without requiring the caller to install one. */
 function resolveRg() {
   if (rgCache) return rgCache;
 
-  const cacheFile = path.join(os.tmpdir(), 'smartgrep', 'rg-cache.json');
-  let cached = null;
-  try { cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch { /* no cache */ }
+  const cacheDir = rgCacheDir();
+  const cacheFile = path.join(cacheDir, 'rg-cache.json');
+  const cached = ensurePrivateDir(cacheDir) ? readRgCache(cacheFile) : null;
 
   const accept = (hit, source) => {
     rgCache = hit;
-    if (source !== 'cache') {
-      try {
-        ensureDir(path.dirname(cacheFile));
-        fs.writeFileSync(cacheFile, `${JSON.stringify(hit)}\n`);
-      } catch { /* best effort */ }
-    }
+    if (source !== 'cache' && ensurePrivateDir(cacheDir)) writeRgCache(cacheFile, hit);
     return hit;
   };
 
@@ -301,9 +381,9 @@ function resolveRg() {
     if (hit) return accept(hit, 'env');
   }
   if (cached && cached.bin) {
-    try {
-      if (fs.statSync(cached.bin).isFile()) return accept({ bin: cached.bin, version: cached.version || 'ripgrep' }, 'cache');
-    } catch { /* stale */ }
+    // The cache lives in a private per-user directory, is not a symlink, and
+    // binds the binary's size+mtime. Changed/missing binaries are re-probed.
+    return accept({ bin: cached.bin, version: cached.version || 'ripgrep' }, 'cache');
   }
 
   // PATH — respects a user-installed rg.
@@ -426,11 +506,17 @@ function runRg(args, opts = {}) {
     collect = true,
     onLine = null,
     shouldStop = null,
+    deadline = null,
+    separator = '\n',
   } = opts;
 
   return new Promise((resolve) => {
-    const rg = resolveRg();
     const started = nowMs();
+    if (deadline && started >= deadline) {
+      resolve({ code: -1, stdout: '', stderr: '', bytes: 0, linesRead: 0, ms: 0, killed: true, killReason: 'deadline', spawnError: null });
+      return;
+    }
+    const rg = resolveRg();
     const argv = [rg.bin, '--no-config', '--no-messages', ...args];
     debug('spawn', JSON.stringify(argv));
 
@@ -448,6 +534,8 @@ function runRg(args, opts = {}) {
     let stderr = '';
     let pending = '';
     let bytes = 0;
+    let linesRead = 0;
+    let spawnError = null;
     let killed = false;
     let killReason = null;
     let settled = false;
@@ -456,6 +544,7 @@ function runRg(args, opts = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      for (const [sig, handler] of signalHandlers) process.removeListener(sig, handler);
       // Only flush a trailing partial record when the run ended normally; after
       // a budget kill `pending` still holds unprocessed bulk data, and parsing
       // it as one record would add bogus candidates past the cap.
@@ -463,7 +552,7 @@ function runRg(args, opts = {}) {
         try { onLine(pending); } catch { /* ignore */ }
       }
       pending = '';
-      resolve({ code: code == null ? -1 : code, signal: signal || null, stdout, stderr, bytes, ms: nowMs() - started, killed, killReason });
+      resolve({ code: code == null ? -1 : code, signal: signal || null, stdout, stderr, bytes, linesRead, ms: nowMs() - started, killed, killReason, spawnError });
     };
 
     const stop = (reason) => {
@@ -473,27 +562,32 @@ function runRg(args, opts = {}) {
       try { child.kill(); } catch { /* ignore */ }
     };
 
-    const timer = setTimeout(() => stop('deadline'), Math.max(150, timeoutMs));
+    const effectiveTimeout = deadline ? Math.max(1, deadline - nowMs()) : timeoutMs;
+    const timer = setTimeout(() => stop('deadline'), Math.max(50, effectiveTimeout));
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       if (settled || killed) return;
       bytes += Buffer.byteLength(chunk, 'utf8');
+      if (bytes > maxStdoutBytes) { stop('byte-budget'); return; }
       if (collect) {
-        if (bytes > maxStdoutBytes) { stop('byte-budget'); return; }
         stdout += chunk;
         return;
       }
       pending += chunk;
       if (pending.length > 32 * 1024 * 1024) { stop('byte-budget'); return; }
       let idx;
-      while ((idx = pending.indexOf('\n')) >= 0) {
+      while ((idx = pending.indexOf(separator)) >= 0) {
         const line = pending.slice(0, idx);
-        pending = pending.slice(idx + 1);
+        pending = pending.slice(idx + separator.length);
+        linesRead += 1;
         if (onLine) {
           try { onLine(line); } catch (error) { debug('onLine threw', String(error)); }
         }
-        if (shouldStop && shouldStop()) { stop('result-budget'); return; }
+        if (shouldStop) {
+          const reason = shouldStop();
+          if (reason) { stop(typeof reason === 'string' ? reason : 'result-budget'); return; }
+        }
         if (bytes > maxStdoutBytes) { stop('byte-budget'); return; }
       }
     });
@@ -502,14 +596,18 @@ function runRg(args, opts = {}) {
       if (stderr.length < 32 * 1024) stderr += chunk.slice(0, 32 * 1024 - stderr.length);
     });
     child.on('error', (error) => {
+      spawnError = error;
       stderr += `\nspawn error: ${error && error.message ? error.message : String(error)}`;
       finish(-1, null);
     });
     child.on('close', (code, signal) => finish(code, signal));
 
-    const onSigint = () => { try { child.kill(); } catch { /* ignore */ } };
-    process.once('SIGINT', onSigint);
-    child.on('close', () => process.removeListener('SIGINT', onSigint));
+    const signalHandlers = new Map();
+    for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+      const handler = () => { interrupted = true; process.exitCode = code; stop('signal'); };
+      signalHandlers.set(sig, handler);
+      process.once(sig, handler);
+    }
   });
 }
 
@@ -568,7 +666,9 @@ function patternTokens(pattern, literal) {
     source = source.replace(/\(\?[a-z]+\)/gi, ' ');
     source = source.replace(/[\\^$.*+?()[\]{}|]/g, ' ');
   }
-  return uniq(source.split(/[^A-Za-z0-9_$-]+/).filter((t) => t.length >= 2)).slice(0, 8);
+  const ascii = source.match(/[A-Za-z0-9_$-]{2,}/g) || [];
+  const cjk = source.match(/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]{2,}/g) || [];
+  return uniq([...ascii, ...cjk]).slice(0, 8);
 }
 
 function parseExcludeFile(root) {
@@ -578,7 +678,9 @@ function parseExcludeFile(root) {
     for (const rawLine of text.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line || line.startsWith('#')) continue;
-      out.push(line.startsWith('!') ? line : `!${line}`);
+      if (line.startsWith('!')) out.push(line);
+      else if (!/[*?[{]/.test(line)) out.push(`!**/${line}`, `!**/${line}/**`);
+      else out.push(`!${line}`);
     }
   } catch { /* absent is normal */ }
   return out;
@@ -598,24 +700,21 @@ function buildCommonArgs(opts) {
   if (opts.follow) args.push('--follow');
   if (opts.type) args.push('--type', opts.type);
 
-  // If the caller explicitly targets a normally-denied directory (e.g. the
-  // grep tool's own node_modules package), honour that intent instead of
-  // silently returning nothing.
-  const pathParts = normalizeSlashes(opts.root || opts.path).split('/').map((part) => part.toLowerCase());
-  const globs = [];
-  if (!opts.all) {
-    for (const glob of defaultDenyGlobs()) {
-      const dirMatch = glob.match(/^!\*\*\/([^/]+)\/\*\*$/);
-      if (dirMatch && pathParts.includes(dirMatch[1].toLowerCase())) continue;
-      globs.push(glob);
+  // Ripgrep applies globs in order and the last match wins. Positive includes
+  // therefore come FIRST; safety denies and user excludes come last so an
+  // include such as *.js can never silently re-enable dist/ or *.min.js.
+  const globs = [...(opts.includes || [])];
+  if (!opts.all) globs.push(...defaultDenyGlobs());
+  for (const exclude of opts.excludes || []) {
+    if (!/[*?[{]/.test(exclude)) {
+      const name = exclude.replace(/^\/+|\/+$/g, '');
+      if (name) globs.push(`!**/${name}`, `!**/${name}/**`);
+    } else {
+      globs.push(exclude.startsWith('!') ? exclude : `!${exclude}`);
     }
   }
-  for (const exclude of opts.excludes || []) {
-    const norm = normalizeUserGlob(exclude);
-    if (norm) globs.push(norm.startsWith('!') ? norm : `!${norm}`);
-  }
-  globs.push(...parseExcludeFile(opts.root || opts.path));
-  for (const include of opts.includes || []) globs.push(include);
+  const ignoreRoots = uniq([opts.root || opts.path, opts.configRoot].filter(Boolean));
+  for (const root of ignoreRoots) globs.push(...parseExcludeFile(root));
   args.push(...globs.flatMap((g) => ['-g', g]));
   return args;
 }
@@ -634,49 +733,83 @@ function patternArgs(opts) {
 // Ranking
 // ---------------------------------------------------------------------------
 
-function scoreFile(entry, opts, tokens) {
+function comparePath(a, b) {
+  const x = normalizeSlashes(a);
+  const y = normalizeSlashes(b);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** Additive, inspectable score components. The sum is the ranker's score. */
+function scoreParts(entry, opts, tokens) {
   const rel = entry.rel;
   const normRel = normalizeSlashes(rel);
   const base = path.basename(rel).toLowerCase();
   const ext = extOf(rel);
-  let score = Math.min(entry.count, 5) * 4;
+  const parts = {
+    density: Math.min(entry.count, 5) * 4,
+    basename: 0,
+    path: 0,
+    role: 0,
+    definition: 0,
+    recency: 0,
+    test: 0,
+    generated: 0,
+    depth: 0,
+    hidden: 0,
+    size: 0,
+  };
 
   for (const token of tokens) {
     const t = token.toLowerCase();
     if (t.length < 2) continue;
-    if (base.includes(t)) score += 45;
-    else if (normRel.toLowerCase().includes(t)) score += 16;
+    if (base.includes(t)) parts.basename += 45;
+    else if (normRel.toLowerCase().includes(t)) parts.path += 16;
   }
 
-  if (CODE_EXT.has(ext)) score += 12;
-  else if (DOC_EXT.has(ext)) score += 7;
-  else if (CONFIG_EXT.has(ext)) score += 4;
-  else if (ext) score += 2;
+  if (CODE_EXT.has(ext)) parts.role += 12;
+  else if (DOC_EXT.has(ext)) parts.role += 7;
+  else if (CONFIG_EXT.has(ext)) parts.role += 4;
+  else if (ext) parts.role += 2;
 
-  if (TEST_PATH_RE.test(normRel)) score -= 18;
-  if (GENERATED_PATH_RE.test(normRel)) score -= 30;
-  if (base.endsWith('.min.js') || base.endsWith('.min.css')) score -= 50;
+  if (TEST_PATH_RE.test(normRel)) parts.test -= opts.testPenalty ?? 18;
+  if (GENERATED_PATH_RE.test(normRel)) parts.generated -= 30;
+  if (base.endsWith('.min.js') || base.endsWith('.min.css')) parts.generated -= 50;
 
   const depth = normRel.split('/').length - 1;
-  score -= Math.max(0, depth - 2) * 2;
-  if (normRel.startsWith('.')) score -= 25;
+  parts.depth -= Math.max(0, depth - 2) * 2;
+  if (normRel.startsWith('.')) parts.hidden -= 25;
 
   if (entry.size != null) {
-    if (entry.size > 512 * 1024) score -= 5;
-    if (entry.size < 256) score -= 3;
+    if (entry.size > 512 * 1024) parts.size -= 5;
+    if (entry.size < 256) parts.size -= 3;
   }
   if (entry.mtime != null) {
     const days = (Date.now() - entry.mtime) / 86400000;
-    if (days <= 7) score += 8;
-    else if (days <= 30) score += 3;
+    if (days >= 0 && days <= 7) parts.recency += 8;
+    else if (days >= 0 && days <= 30) parts.recency += 3;
   }
-  if (entry.defHits) score += Math.min(entry.defHits, 5) * 10;
-  return Math.round(score);
+  if (entry.defHits) parts.definition += Math.min(entry.defHits, 5) * 10;
+  return parts;
+}
+
+function scoreFile(entry, opts, tokens) {
+  const parts = scoreParts(entry, opts, tokens);
+  entry.scoreParts = parts;
+  return Object.values(parts).reduce((sum, value) => sum + value, 0);
 }
 
 function rankCandidates(candidates, opts, tokens, statLimit = 250) {
   const sorted = candidates.slice();
-  for (const entry of sorted.slice(0, statLimit)) {
+  // First rank with the signals that need no stat. This avoids giving recency
+  // and size bonuses only to whichever files ripgrep happened to emit first.
+  for (const entry of sorted) entry.score = scoreFile(entry, opts, tokens);
+  sorted.sort((a, b) => (b.score - a.score) || comparePath(a.rel, b.rel));
+
+  const shouldStatAll = opts.sort === 'mtime';
+  const baseCutoff = sorted[Math.min(statLimit, sorted.length) - 1]?.score ?? -Infinity;
+  const statCount = shouldStatAll ? sorted.length : sorted.length;
+  for (const entry of sorted) {
+    if (!shouldStatAll && entry.score < baseCutoff - 8) break;
     try {
       const st = fs.statSync(entry.abs);
       entry.size = st.size;
@@ -686,7 +819,7 @@ function rankCandidates(candidates, opts, tokens, statLimit = 250) {
   for (const entry of sorted) entry.score = scoreFile(entry, opts, tokens);
   sorted.sort((a, b) => (b.score - a.score)
     || (a.rel.split('/').length - b.rel.split('/').length)
-    || a.rel.localeCompare(b.rel));
+    || comparePath(a.rel, b.rel));
   return sorted;
 }
 
@@ -698,9 +831,9 @@ function definitionRegex(token) {
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const kw = DEF_KEYWORDS.join('|');
   cached = new RegExp(
-    `(?:^|[^\\w$])(?:${kw})\\s+${escaped}\\b`
-    + `|(?:^|[^\\w$])${escaped}\\s*(?::=|=(?!=))\\s*(?:async\\s+)?(?:function|class|\\(|\\[|\\{|<)?`,
-    'i',
+    `(?:^|[^\\p{L}\\p{N}_$])(?:${kw})\\s+${escaped}(?=$|[^\\p{L}\\p{N}_$])`
+    + `|(?:^|[^\\p{L}\\p{N}_$])${escaped}(?=$|[^\\p{L}\\p{N}_$])\\s*(?::=|=(?!=))\\s*(?:async\\s+)?(?:function|class|\\(|\\[|\\{|<)?`,
+    'iu',
   );
   DEF_RE_CACHE.set(token, cached);
   return cached;
@@ -724,6 +857,9 @@ function countDefinitionHits(entry, tokens) {
 
 function failedRunToError(run) {
   const stderr = (run.stderr || '').trim();
+  if (/unrecognized file type|unknown file type/i.test(stderr)) {
+    return new CliError(`ripgrep rejected the file type: ${truncate(stderr.split('\n')[0], 400)}`, 'EINVALIDTYPE', 2);
+  }
   if (/regex parse error|error parsing glob|unrecognized flag|invalid value|Compiled regex exceeds|error: unexpected argument/i.test(stderr)) {
     return new CliError(`ripgrep rejected the search: ${truncate(stderr.split('\n')[0], 400)}`, 'EINVALIDPATTERN', 2);
   }
@@ -735,18 +871,28 @@ function newEntry(absPath, root) {
   return { abs: absPath, rel: relTo(root, absPath), count: 0, defHits: 0, lines: [] };
 }
 
+function decodeRgText(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value.text === 'string') return value.text;
+  if (value && typeof value.bytes === 'string') {
+    try { return Buffer.from(value.bytes, 'base64').toString('utf8'); } catch { return ''; }
+  }
+  return '';
+}
+
 /** Parse one `rg --json` NDJSON record into the collector. */
-function consumeJsonRecord(line, map, root, perFileLimit) {
+function consumeJsonRecord(line, map, root, perFileLimit, stats = null) {
   if (!line || line[0] !== '{') return;
   let record;
   try { record = JSON.parse(line); } catch { return; }
   const type = record && record.type;
   if (type !== 'match' && type !== 'context') return;
+  if (stats) stats.records += 1;
   const data = record.data;
   if (!data) return;
-  const fileText = data.path && data.path.text;
-  const lineText = data.lines && data.lines.text;
-  if (typeof fileText !== 'string' || typeof lineText !== 'string') return;
+  const fileText = decodeRgText(data.path);
+  const lineText = decodeRgText(data.lines);
+  if (!fileText || typeof lineText !== 'string') return;
   const abs = path.isAbsolute(fileText) ? fileText : path.resolve(root, fileText);
   let entry = map.get(abs);
   if (!entry) { entry = newEntry(abs, root); map.set(abs, entry); }
@@ -754,9 +900,9 @@ function consumeJsonRecord(line, map, root, perFileLimit) {
     if (entry.lines.length < perFileLimit * 3) entry.lines.push({ n: data.line_number, text: lineText.replace(/\r?\n$/, ''), context: true });
     return;
   }
-  if (entry.count >= perFileLimit) return;
+  if (entry.count > perFileLimit) return;
   entry.count += 1;
-  entry.lines.push({ n: data.line_number, text: lineText.replace(/\r?\n$/, ''), context: false });
+  if (entry.count <= perFileLimit) entry.lines.push({ n: data.line_number, text: lineText.replace(/\r?\n$/, ''), context: false });
 }
 
 /**
@@ -766,48 +912,47 @@ function consumeJsonRecord(line, map, root, perFileLimit) {
  * printer), which keeps a single minified/base64 line from consuming the whole
  * byte budget.
  *
- * Layout: a file path on its own line, then `N:text` (match) and `N-text`
- * (context) rows until a blank line. Match rows are recognised by their
- * numeric prefix; Windows drive letters are in path rows, never in text rows.
+ * Layout with --heading --null: path<NUL>body, blank line, next path<NUL>body.
+ * Match rows use `N:text` and context rows use `N-text`.
  */
-function makePlainStreamParser(map, root, perFileLimit, fallbackAbs = null) {
-  let current = null;
+function makePlainNullParser(map, root, perFileLimit, stats = null) {
+  let currentAbs = null;
   const getEntry = (abs) => {
     let entry = map.get(abs);
     if (!entry) { entry = newEntry(abs, root); map.set(abs, entry); }
     return entry;
   };
-  return (rawLine) => {
-    // CRLF sources leave a trailing CR on the printed line; without stripping it
-    // a match row fails the numeric-prefix test and is mistaken for a path.
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    if (line === '') { current = null; return; }
-    const prefix = /^(\d+)([:-])(.*)$/.exec(line);
-    if (prefix) {
-      // ripgrep omits the file heading when exactly one file is searched; the
-      // caller supplies that file as a fallback so single-file searches parse.
-      if (!current) {
-        if (!fallbackAbs) return;
-        current = getEntry(fallbackAbs);
-      }
+  return (record) => {
+    if (currentAbs === null) {
+      currentAbs = path.isAbsolute(record) ? record : path.resolve(root, record);
+      return;
+    }
+    // Heading NUL format: path, NUL, body, blank line, next path, NUL, body.
+    const sep = record.indexOf('\n\n');
+    const body = sep >= 0 ? record.slice(0, sep) : record;
+    const nextPath = sep >= 0 ? record.slice(sep + 2) : '';
+    for (const rawLine of body.split('\n')) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (!line || line === '--') continue;
+      const prefix = /^(\d+)([:-])(.*)$/.exec(line);
+      if (!prefix) continue;
+      if (stats) stats.records += 1;
+      const current = getEntry(currentAbs);
       const n = Number(prefix[1]);
       const isContext = prefix[2] === '-';
       const text = prefix[3];
       if (isContext) {
         if (current.lines.length < perFileLimit * 3 + 4) current.lines.push({ n, text, context: true });
-      } else if (current.count < perFileLimit) {
+      } else if (current.count <= perFileLimit) {
         current.count += 1;
-        current.lines.push({ n, text, context: false });
+        if (current.count <= perFileLimit) current.lines.push({ n, text, context: false });
       }
-      return;
     }
-    // Anything else is a file heading (ripgrep prints it once per file).
-    const abs = path.isAbsolute(line) ? line : path.resolve(root, line);
-    current = getEntry(abs);
+    currentAbs = nextPath ? (path.isAbsolute(nextPath) ? nextPath : path.resolve(root, nextPath)) : null;
   };
 }
 
-async function streamSearch(opts, limits) {
+async function streamSearch(opts, limits, deadline = null) {
   const tokens = patternTokens(opts.pattern, opts.literal);
   const map = new Map();
   const contextLines = opts.context != null ? opts.context : (opts.mode === 'context' ? 3 : 0);
@@ -818,31 +963,35 @@ async function streamSearch(opts, limits) {
     // Cheapest possible pass: path + count per file, no content envelope.
     const args = [
       ...buildCommonArgs(opts),
-      '-c', '-m', '5', '--no-heading',
+      '-c', '-m', '6', '--no-heading', '--null',
       ...patternArgs(opts),
       '--', opts.searchTarget,
     ];
+    let countPath = null;
     const run = await runRg(args, {
       timeoutMs: opts.timeoutMs,
+      deadline,
       maxStdoutBytes: Math.min(limits.bytes, 8 * 1024 * 1024),
       cwd,
       collect: false,
-      onLine: (line) => {
-        if (!line) return;
-        const idx = line.lastIndexOf(':');
-        if (idx <= 0) return;
-        const countText = line.slice(idx + 1);
+      separator: '\0',
+      onLine: (record) => {
+        if (!record) return;
+        if (countPath === null) { countPath = record; return; }
+        const idx = record.indexOf('\n');
+        const countText = (idx >= 0 ? record.slice(0, idx) : record).trim();
+        const file = countPath;
+        countPath = idx >= 0 ? record.slice(idx + 1) : null;
         if (!/^\d+$/.test(countText)) return;
-        let file = line.slice(0, idx);
-        if (file.startsWith('./')) file = file.slice(2);
         const abs = path.isAbsolute(file) ? file : path.resolve(cwd, file);
-        const count = Number(countText) || 0;
-        if (count <= 0) return;
+        const observed = Number(countText) || 0;
+        if (observed <= 0) return;
+        const count = Math.min(observed, 5);
         const prev = map.get(abs);
-        if (!prev) map.set(abs, { ...newEntry(abs, cwd), count, countCapped: count >= 5 });
-        else if (prev.count < count) { prev.count = count; prev.countCapped = count >= 5; }
+        if (!prev) map.set(abs, { ...newEntry(abs, cwd), count, countCapped: observed > 5 });
+        else if (prev.count < count) { prev.count = count; prev.countCapped = observed > 5; }
       },
-      shouldStop: () => map.size >= limits.candidateFiles,
+      shouldStop: () => map.size >= limits.candidateFiles ? 'candidate-budget' : null,
     });
     const error = failedRunToError(run);
     if (error) throw error;
@@ -856,42 +1005,44 @@ async function streamSearch(opts, limits) {
   const args = useJson
     ? [
       ...buildCommonArgs(opts),
-      '--json', '-n', '-m', String(Math.max(1, opts.maxPerFile)), '-C', String(contextLines),
+      '--json', '-n', '-m', String(Math.max(1, opts.maxPerFile) + 1), '-C', String(contextLines),
       '--max-columns', String(clamp(opts.maxLine + 100, 120, 8000)), '--max-columns-preview',
       ...patternArgs(opts),
       '--', opts.searchTarget,
     ]
     : [
       ...buildCommonArgs(opts),
-      '--heading', '-n', '-m', String(Math.max(1, opts.maxPerFile)), '-C', String(contextLines),
+      '--heading', '-n', '-m', String(Math.max(1, opts.maxPerFile) + 1), '-C', String(contextLines),
       '--max-columns', String(clamp(opts.maxLine + 100, 120, 8000)), '--max-columns-preview',
-      '--color', 'never',
+      '--color', 'never', '--null',
       ...patternArgs(opts),
       '--', opts.searchTarget,
     ];
+  const recordStats = { records: 0 };
   const onLine = useJson
-    ? (line) => consumeJsonRecord(line, map, cwd, opts.maxPerFile)
-    : makePlainStreamParser(map, cwd, opts.maxPerFile);
+    ? (line) => consumeJsonRecord(line, map, cwd, opts.maxPerFile, recordStats)
+    : makePlainNullParser(map, cwd, opts.maxPerFile, recordStats);
   const run = await runRg(args, {
     timeoutMs: opts.timeoutMs,
+    deadline,
     maxStdoutBytes: limits.bytes,
     cwd,
     collect: false,
+    separator: useJson ? '\n' : '\0',
     onLine,
-    shouldStop: () => {
-      let records = 0;
-      for (const entry of map.values()) records += entry.lines.length;
-      return map.size >= limits.candidateFiles || records >= limits.records;
-    },
+    shouldStop: () => map.size >= limits.candidateFiles ? 'candidate-budget' : recordStats.records >= limits.records ? 'record-budget' : null,
   });
   const error = failedRunToError(run);
   if (error) throw error;
-  for (const entry of map.values()) entry.countCapped = entry.count >= opts.maxPerFile;
-  return { map, tokens, run, contextLines };
+  for (const entry of map.values()) {
+    entry.countCapped = entry.count > opts.maxPerFile;
+    entry.count = Math.min(entry.count, opts.maxPerFile);
+  }
+  return { map, tokens, run, contextLines, recordStats };
 }
 
 /** Fetch surrounding context for a very small result set (one extra pass). */
-async function expandContext(opts, ranked, tokens) {
+async function expandContext(opts, ranked, tokens, deadline = null) {
   const targets = ranked.filter((entry) => entry.count > 0).slice(0, 4);
   if (!targets.length) return ranked;
   const contextN = Math.max(3, opts.context ?? 3);
@@ -903,8 +1054,11 @@ async function expandContext(opts, ranked, tokens) {
     ...patternArgs(opts),
     '--', ...targets.map((entry) => entry.rel),
   ];
+  const remaining = deadline ? Math.max(1, deadline - nowMs()) : 4000;
+  if (remaining < 100) return ranked;
   const run = await runRg(args, {
-    timeoutMs: 4000,
+    timeoutMs: remaining,
+    deadline,
     maxStdoutBytes: 8 * 1024 * 1024,
     cwd: opts.root,
     collect: false,
@@ -938,7 +1092,7 @@ function renderHeader(opts, summary) {
   if (opts.mode !== 'files') parts.push(`${summary.totalMatches}${summary.countsCapped ? '+' : ''} matches`);
   const bits = [`${(summary.elapsedMs / 1000).toFixed(2)}s`];
   if (summary.partial) bits.push(`PARTIAL:${summary.partialReason || 'budget'}`);
-  if (summary.errors) bits.push(`${summary.errors} unreadable path${summary.errors === 1 ? '' : 's'} skipped`);
+  else if (!summary.complete && summary.errors) bits.push(`INCOMPLETE:${summary.errors} unreadable path${summary.errors === 1 ? '' : 's'} skipped`);
   return `smartgrep: ${parts.join(' / ')} · ${bits.join(' · ')}`;
 }
 
@@ -946,13 +1100,16 @@ function renderText(result) {
   const { opts, files, summary, hints } = result;
   const lines = [renderHeader(opts, summary)];
   for (const file of files) {
-    let head = file.rel;
+    let head = sanitizeDisplay(file.rel);
     if (opts.mode !== 'files') head += `  ×${file.count}${file.countCapped ? '+' : ''}`;
     if (file.defHits) head += `  [${file.defHits} def]`;
+    if (opts.explain && file.scoreParts) {
+      head += `  [score=${file.score} ${Object.entries(file.scoreParts).filter(([,v]) => v).map(([k,v]) => `${k}${v > 0 ? '+' : ''}${v}`).join(' ')}]`;
+    }
     lines.push(head);
     if (opts.mode === 'files' || opts.mode === 'count' || !file.lines || !file.lines.length) continue;
     for (const line of file.lines) {
-      lines.push(`  ${line.n}${line.context ? '-' : ':'} ${truncate(line.text, opts.maxLine)}`);
+      lines.push(`  ${line.n}${line.context ? '-' : ':'} ${sanitizeDisplay(truncate(line.text, opts.maxLine))}`);
     }
   }
   if (summary.omittedFiles > 0) {
@@ -966,15 +1123,18 @@ function renderText(result) {
 // Argument parsing
 // ---------------------------------------------------------------------------
 
-const VERBS = new Set(['search', 'files', 'sym', 'index', 'doctor', 'help', 'version']);
+const VERBS = new Set(['search', 'files', 'sym', 'index', 'doctor', 'plan', 'init', 'help', 'version']);
 
-const USAGE = `smartgrep ${VERSION} — agent-first code search over ripgrep
+const USAGE = `smartgrep ${VERSION} — planned, provenance-first code search over ripgrep
 
 USAGE
   smartgrep search <pattern> [options]     # content search (default verb)
   smartgrep files  <query>   [options]     # find files by path/name
-  smartgrep sym    <symbol>  [options]     # find definitions of a symbol
-  smartgrep doctor                          # environment + workspace diagnostics
+  smartgrep sym    <symbol>  [options]     # indexed definition lookup
+  smartgrep plan   [query]   [options]     # recommend a scope before searching
+  smartgrep init                           # create config/ignore templates (never clobbers)
+  smartgrep index status|build|update|verify
+  smartgrep doctor                         # environment + workspace diagnostics
   smartgrep version | help
 
 SEARCH OPTIONS
@@ -990,11 +1150,14 @@ SEARCH OPTIONS
       --max-line <n>        truncate each printed line to n chars (default 300)
       --max-file-size <sz>  skip files larger than sz (default 2M; 0 = off)
       --max-candidates <n>  stop searching after n candidate files (default 300)
-      --budget <tokens>     approximate token budget for output (default 6000)
+      --budget <tokens>     approximate output token budget (default 6000)
       --timeout <ms>        wall-clock budget (default 10000, max 120000)
-      --thorough            larger caps + 25s budget (completeness over latency)
-      --full-scan           do not cap file size (implies --thorough caps)
+      --thorough            25s + larger caps (still bounded; inspect complete)
+      --full-scan           disable the file-size cap + 25s budget
       --adaptive-context    one extra pass to add context when hits are few
+      --offset <n>          skip the first n ranked results (pagination)
+      --include-tests       disable the usual test/fixture path penalty
+      --explain             show additive score components
       --all                 search binary-ish extensions too (disables deny list)
       --hidden              include hidden files/dirs
       --no-ignore           ignore .gitignore/.ignore rules
@@ -1003,28 +1166,47 @@ SEARCH OPTIONS
   -w, --word                word-boundary match
   -U, --multiline           multiline search (pattern may span lines)
       --sort <s>            score | count | mtime | path   (default score)
-      --json                machine-readable result
+      --json                machine-readable result (includes coverage)
       --stats               append timing/scan stats (text mode)
       --quiet               suppress hints
   -h, --help                show this help
 
 FILES OPTIONS
-      --path, --include, --exclude, --max <n> (default 50)
+      --path, --include, --exclude, --max <n> (default 50), --offset <n>
       --sort <mtime|path|size>   (default relevance + recency)
-      --regex | --glob      treat query as regex / glob instead of substring
+      --regex | --glob      regex query, or let ripgrep interpret a glob query
       --case-sensitive      case-sensitive substring match
       --json
+  Default query syntax: space-separated terms are AND; | separates OR groups.
 
 SYM OPTIONS
-      --path, --lang <l>, --max <n>, --regex, --kind <k>, --json
+      --path, --lang <l>, --max <n> (default 50), --json
+      --regex | --prefix    regex/prefix symbol-name match
+      --kind <k>             comma-separated kinds (function,class,method,...)
+      --no-index             force the live-search fallback
+      --rebuild              force a full index rebuild
+  The index is incremental, lexical and coverage-reported. Negative answers are
+  candidates, not proof of absence; verify with search when it matters.
+
+PLAN / INIT / INDEX
+  plan [query]              lists files only (no content reads), ranks project scopes
+  init                      writes .smartgrep/config.json + ignore if absent
+  index status              read-only index summary
+  index build               force a complete rebuild
+  index update              incremental refresh
+  index verify              SHA-256 freshness verification (read-only)
+
+CONFIG
+  <root>/.smartgrep/config.json (nearest project config is inherited)
+  CLI flags > config > defaults. Unknown keys warn; invalid values fail loudly.
 
 ENVIRONMENT
   SMARTGREP_RG=/path/to/rg   override the ripgrep binary
   SMARTGREP_DEBUG=1          print spawned argv to stderr
 
 EXIT CODES
-  0 ok (including "no matches" and partial results — inspect the output)
-  2 bad arguments / invalid pattern
+  0 ok (including "no matches" and partial results — inspect complete/coverage)
+  2 bad arguments / invalid pattern / invalid config
   3 ripgrep unavailable
 `;
 
@@ -1072,6 +1254,14 @@ function parseArgs(rawArgs) {
     json: false,
     stats: false,
     quiet: false,
+    explain: false,
+    offset: 0,
+    includeTests: false,
+    testPenalty: 18,
+    useIndex: true,
+    rebuildIndex: false,
+    prefix: false,
+    explicit: new Set(),
     max: null,
     lang: null,
     kind: null,
@@ -1094,7 +1284,7 @@ function parseArgs(rawArgs) {
       flag = flag.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
       if (arg.includes('=')) arg = `${flag}=${arg.slice(arg.indexOf('=') + 1)}`;
     }
-    const val = () => { const r = takeValue(argv, i, flag); i = r.next; return r.value; };
+    const val = () => { const r = takeValue(argv, i, flag); i = r.next; opts.explicit.add(flag); return r.value; };
     switch (flag) {
       case '-h': case '--help': opts.help = true; break;
       case '--version': opts.version = true; break;
@@ -1113,9 +1303,15 @@ function parseArgs(rawArgs) {
       case '--budget': opts.budget = clamp(parseNumber(val(), 6000), 200, 200000); break;
       case '--timeout': opts.timeoutMs = clamp(parseNumber(val(), 10000), 1000, 120000); break;
       case '--threads': case '-j': opts.threads = clamp(parseNumber(val(), opts.threads), 1, 64); break;
-      case '--thorough': opts.thorough = true; break;
-      case '--full-scan': opts.fullScan = true; break;
+      case '--thorough': opts.thorough = true; opts.explicit.add(flag); break;
+      case '--full-scan': opts.fullScan = true; opts.explicit.add(flag); break;
       case '--adaptive-context': opts.adaptiveContext = true; break;
+      case '--explain': opts.explain = true; break;
+      case '--offset': opts.offset = clamp(parseNumber(val(), 0), 0, 100000); break;
+      case '--include-tests': opts.includeTests = true; opts.testPenalty = 0; opts.explicit.add(flag); break;
+      case '--no-index': opts.useIndex = false; break;
+      case '--rebuild': opts.rebuildIndex = true; break;
+      case '--prefix': opts.prefix = true; break;
       case '--all': opts.all = true; break;
       case '--hidden': opts.hidden = true; break;
       case '--no-ignore': opts.noIgnore = true; break;
@@ -1141,9 +1337,14 @@ function parseArgs(rawArgs) {
 
   if (opts.thorough) {
     opts.timeoutMs = Math.max(opts.timeoutMs, 25000);
-    opts.fullScan = true;
   }
-  if (!opts.pattern && positional.length) opts.pattern = positional.shift();
+  if (opts.fullScan) {
+    opts.maxFileSize = 0;
+    opts.timeoutMs = Math.max(opts.timeoutMs, 25000);
+  }
+  if ((opts.verb === 'search' || opts.verb === 'files' || opts.verb === 'sym' || opts.verb === 'plan') && !opts.pattern && positional.length) {
+    opts.pattern = positional.shift();
+  }
   opts.extraPositional = positional;
   opts.path = opts.path ? path.resolve(opts.path) : process.cwd();
   return opts;
@@ -1172,8 +1373,9 @@ async function searchVerb(opts) {
   const limits = opts.thorough || opts.fullScan ? { ...THOROUGH_LIMITS } : { ...DEFAULT_LIMITS };
   if (opts.maxCandidates) limits.candidateFiles = opts.maxCandidates;
   const started = nowMs();
+  const deadline = started + opts.timeoutMs;
 
-  const { map, tokens, run, contextLines } = await streamSearch(opts, limits);
+  const { map, tokens, run, contextLines } = await streamSearch(opts, limits, deadline);
   const candidates = Array.from(map.values());
   // Definition hits are a ranking signal; compute them once lines are in hand.
   for (const entry of candidates) entry.defHits = countDefinitionHits(entry, tokens);
@@ -1187,17 +1389,22 @@ async function searchVerb(opts) {
       ? `time budget ${opts.timeoutMs}ms reached`
       : run.killReason === 'byte-budget'
         ? 'output budget reached'
-        : 'candidate budget reached (pattern matched many files)';
+        : run.killReason === 'record-budget'
+          ? 'record budget reached'
+          : run.killReason === 'candidate-budget'
+            ? 'candidate budget reached (pattern matched many files)'
+            : 'result budget reached';
   }
 
-  if (run.code !== 0 && run.code !== 1) {
+  if (!run.killed && run.code !== 0 && run.code !== 1) {
     // exit 2: at least one path could not be read; stdout still contains every
-    // match ripgrep found. Report it, do not discard the result.
+    // match ripgrep found. Report it, do not discard the result. A budget kill
+    // has code null/-1 and is already represented by partial, not an error.
     ranked.errors = (ranked.errors || 0) + 1;
   }
 
   if (opts.adaptiveContext && !opts.context && ranked.length > 0 && ranked.length <= 4 && !partial) {
-    await expandContext(opts, ranked, tokens);
+    await expandContext(opts, ranked, tokens, deadline);
     for (const entry of ranked) entry.score = scoreFile(entry, opts, tokens);
     ranked.sort((a, b) => (b.score - a.score) || a.rel.localeCompare(b.rel));
   }
@@ -1209,19 +1416,22 @@ async function searchVerb(opts) {
 
   const totalMatches = ranked.reduce((sum, f) => sum + f.count, 0);
   const countsCapped = ranked.some((f) => f.countCapped);
+  const complete = !partial && (ranked.errors || 0) === 0;
+  const offset = clamp(opts.offset || 0, 0, ranked.length);
+  const eligible = ranked.slice(offset);
 
   // Fit the ranked list into the token budget.
   const shown = [];
   const hints = [];
   let approxTokens = 0;
-  for (const entry of ranked) {
+  for (const entry of eligible) {
     if (shown.length >= opts.maxFiles) break;
     const linesCost = (entry.lines || [])
       .map((line) => `${line.n}${line.context ? '-' : ':'} ${truncate(line.text, opts.maxLine)}`)
       .join('\n');
     const cost = estimateTokens(`${entry.rel}×${entry.count} ${linesCost}`);
     if (shown.length > 0 && approxTokens + cost > opts.budget) {
-      hints.push(`output budget (${opts.budget} tokens) reached: ${ranked.length - shown.length} files omitted — narrow with --path/--include or raise --budget`);
+      hints.push(`output budget (${opts.budget} tokens) reached: ${eligible.length - shown.length} files omitted — narrow with --path/--include or raise --budget`);
       break;
     }
     approxTokens += cost;
@@ -1235,11 +1445,16 @@ async function searchVerb(opts) {
     countsCapped,
     partial,
     partialReason,
+    complete,
     errors: ranked.errors || 0,
     readBytes: run.bytes,
+    linesRead: run.linesRead || 0,
+    offset,
     candidates: candidates.length,
     contextLines,
     omittedFiles: ranked.length - shown.length,
+    offsetFiles: offset,
+    displayTruncated: ranked.length - shown.length > offset,
     omittedMatches: totalMatches - shown.reduce((sum, f) => sum + f.count, 0),
     tokensEst: approxTokens,
   };
@@ -1254,6 +1469,7 @@ async function searchVerb(opts) {
   if (summary.errors > 0 && !opts.quiet) {
     hints.push('some paths were unreadable and skipped; matches above are still valid');
   }
+  for (const warning of opts.configWarnings || []) hints.push(`config warning: ${warning}`);
   if (opts.quiet) hints.length = 0;
 
   const result = { opts, files: shown, summary, hints };
@@ -1275,21 +1491,35 @@ async function searchVerb(opts) {
       elapsedMs: summary.elapsedMs,
       partial: summary.partial,
       partialReason: summary.partialReason,
+      complete: summary.complete,
+      coverage: {
+        scanComplete: !summary.partial,
+        complete: summary.complete,
+        observedCounts: true,
+        errors: summary.errors,
+        displayTruncated: summary.displayTruncated,
+        offsetFiles: summary.offsetFiles,
+        budgetApproximate: true,
+        limits: { candidateFiles: limits.candidateFiles, records: limits.records, bytes: limits.bytes, timeoutMs: opts.timeoutMs },
+      },
       pass: {
         candidates: summary.candidates,
         readBytes: summary.readBytes,
+        linesRead: summary.linesRead,
         contextLines: summary.contextLines,
       },
-      counts: { files: summary.totalFiles, matches: summary.totalMatches, countsCapped: summary.countsCapped },
+      counts: { files: summary.totalFiles, matches: summary.totalMatches, countsCapped: summary.countsCapped, observed: true },
       files: shown.map((entry) => ({
         path: entry.abs,
         rel: normalizeSlashes(entry.rel),
         count: entry.count,
+        countCapped: !!entry.countCapped,
         score: entry.score,
+        ...(opts.explain ? { scoreParts: entry.scoreParts } : {}),
         defHits: entry.defHits || 0,
         size: entry.size ?? null,
         mtime: entry.mtime ? Math.round(entry.mtime) : null,
-        lines: (entry.lines || []).map((line) => ({
+        lines: (opts.mode === 'files' || opts.mode === 'count') ? [] : (entry.lines || []).map((line) => ({
           n: line.n,
           text: truncate(line.text, opts.maxLine),
           context: !!line.context,
@@ -1297,6 +1527,8 @@ async function searchVerb(opts) {
       })),
       omitted: { files: summary.omittedFiles, matches: summary.omittedMatches },
       errors: summary.errors,
+      configWarnings: opts.configWarnings || [],
+      offset: summary.offset,
       hints,
       tokensEst: summary.tokensEst,
     };
@@ -1308,8 +1540,10 @@ async function searchVerb(opts) {
       elapsedMs: summary.elapsedMs,
       candidates: summary.candidates,
       readKB: Math.round(summary.readBytes / 1024),
+      linesRead: summary.linesRead,
       errors: summary.errors,
       partial: summary.partial,
+      complete: summary.complete,
     })}`;
   }
   return text;
@@ -1319,69 +1553,89 @@ async function searchVerb(opts) {
 // files verb — path/name search
 // ---------------------------------------------------------------------------
 
+async function listFiles(opts, { extraArgs = [], timeoutMs = 20000, maxBytes = 24 * 1024 * 1024 } = {}) {
+  const args = [...buildCommonArgs(opts), ...extraArgs, '--files', '--null', '--', opts.searchTarget];
+  const run = await runRg(args, { timeoutMs, maxStdoutBytes: maxBytes, cwd: opts.root, separator: '\0' });
+  const error = failedRunToError(run);
+  if (error) throw error;
+  const completeStdout = run.killed && !run.stdout.endsWith('\0')
+    ? run.stdout.slice(0, Math.max(0, run.stdout.lastIndexOf('\0') + 1))
+    : run.stdout;
+  const paths = completeStdout.split('\0').filter(Boolean);
+  return { paths, run };
+}
+
+function queryGroups(query) {
+  return String(query).split('|').map((group) => group.trim().split(/\s+/).filter(Boolean)).filter((group) => group.length);
+}
+
 async function filesVerb(opts) {
   const query = opts.pattern;
   if (!query) throw new CliError('missing query (smartgrep files <query>)', 'EBADARG');
   prepareTarget(opts);
   const started = nowMs();
-  const args = [...buildCommonArgs(opts), '--files', '--', opts.searchTarget];
-  const run = await runRg(args, {
+  const extraArgs = opts.globQuery ? ['-g', opts.globQuery] : [];
+  const { paths, run } = await listFiles(opts, {
+    extraArgs,
     timeoutMs: Math.max(opts.timeoutMs, 15000),
-    maxStdoutBytes: 16 * 1024 * 1024,
-    cwd: opts.root,
+    maxBytes: 16 * 1024 * 1024,
   });
-  if (run.spawnError) throw new CliError(`could not start ripgrep: ${run.stderr}`, 'ERUNFAILED', 3);
-  const paths = run.stdout.split('\n').filter(Boolean);
 
   const caseSensitive = opts.caseSensitive;
-  let filter;
-  if (opts.globQuery) {
-    const glob = opts.globQuery.replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replace(/\?/g, '.');
-    filter = (p) => new RegExp(`(^|/)${glob}($|/|\\.)`, 'i').test(p);
-  } else if (opts.regex) {
-    let re;
-    try { re = new RegExp(query, caseSensitive ? '' : 'i'); } catch (error) {
+  let filter = null;
+  if (!opts.globQuery && opts.regex) {
+    try { filter = new RegExp(query, caseSensitive ? '' : 'i'); } catch (error) {
       throw new CliError(`invalid --regex: ${error.message}`, 'EINVALIDPATTERN');
     }
-    filter = (p) => re.test(p);
-  } else {
-    const terms = query.split(/\s+/).filter(Boolean);
-    filter = (p) => {
-      const hay = caseSensitive ? p : p.toLowerCase();
-      return terms.every((term) => hay.includes(caseSensitive ? term : term.toLowerCase()));
-    };
   }
+  const groups = queryGroups(query);
+  const matchesQuery = (p) => {
+    if (filter) return filter.test(p);
+    const hay = caseSensitive ? p : p.toLowerCase();
+    return groups.some((group) => group.every((term) => hay.includes(caseSensitive ? term : term.toLowerCase())));
+  };
 
   const max = opts.max || 50;
   const hits = [];
-  for (const rel of paths) {
-    const display = relTo(opts.root, path.resolve(opts.root, rel));
+  for (const listed of paths) {
+    const abs = path.isAbsolute(listed) ? listed : path.resolve(opts.root, listed);
+    const display = relTo(opts.root, abs);
     const normalized = normalizeSlashes(display);
-    if (!filter(normalized)) continue;
+    if (!opts.globQuery && !matchesQuery(normalized)) continue;
     const base = globBaseName(normalized).toLowerCase();
-    const queryLower = query.toLowerCase();
     let score = 0;
-    if (base === queryLower || base.startsWith(`${queryLower}.`)) score += 100;
-    else if (base.includes(queryLower)) score += 60;
-    else if (normalized.toLowerCase().includes(queryLower)) score += 20;
+    for (const group of groups) {
+      const q = group.join(' ').toLowerCase();
+      let candidate = 0;
+      if (base === q || base.startsWith(`${q}.`)) candidate = 100;
+      else if (base.includes(q)) candidate = 60;
+      else if (normalized.toLowerCase().includes(q)) candidate = 20;
+      score = Math.max(score, candidate);
+    }
     score -= (normalized.split('/').length - 1) * 2;
     let size = null;
     let mtime = null;
-    if (hits.length < 500) {
-      try { const st = fs.statSync(path.resolve(opts.root, rel)); size = st.size; mtime = st.mtimeMs; } catch { /* ignore */ }
+    if (hits.length < 500 || opts.sort === 'mtime' || opts.sort === 'size') {
+      try { const st = fs.statSync(abs); size = st.size; mtime = st.mtimeMs; } catch { /* ignore */ }
     }
-    if (mtime) score += Math.max(0, 30 - Math.floor((Date.now() - mtime) / 86400000));
-    hits.push({ rel: normalized, abs: path.resolve(opts.root, rel), score, size, mtime });
+    if (mtime) {
+      const days = (Date.now() - mtime) / 86400000;
+      if (days >= 0) score += Math.max(0, 30 - Math.floor(days));
+    }
+    hits.push({ rel: normalized, abs, score, size, mtime });
     if (hits.length > 20000) break;
   }
 
-  if (opts.sort === 'mtime') hits.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
-  else if (opts.sort === 'size') hits.sort((a, b) => (b.size || 0) - (a.size || 0));
-  else if (opts.sort === 'path') hits.sort((a, b) => a.rel.localeCompare(b.rel));
-  else hits.sort((a, b) => (b.score - a.score) || a.rel.localeCompare(b.rel));
+  if (opts.sort === 'mtime') hits.sort((a, b) => (b.mtime || 0) - (a.mtime || 0) || comparePath(a.rel, b.rel));
+  else if (opts.sort === 'size') hits.sort((a, b) => (b.size || 0) - (a.size || 0) || comparePath(a.rel, b.rel));
+  else if (opts.sort === 'path') hits.sort((a, b) => comparePath(a.rel, b.rel));
+  else hits.sort((a, b) => (b.score - a.score) || comparePath(a.rel, b.rel));
 
-  const shown = hits.slice(0, max);
+  const offset = clamp(opts.offset || 0, 0, hits.length);
+  const shown = hits.slice(offset, offset + max);
   const elapsedMs = nowMs() - started;
+  const displayTruncated = hits.length > shown.length;
+  const errors = !run.killed && run.code !== 0 && run.code !== 1 ? 1 : 0;
 
   if (opts.json) {
     return {
@@ -1390,41 +1644,386 @@ async function filesVerb(opts) {
       verb: 'files',
       query: { query, path: opts.path, regex: !!opts.regex, glob: opts.globQuery || null },
       elapsedMs,
-      counts: { matched: hits.length, shown: shown.length },
+      complete: !run.killed && errors === 0,
+      partial: run.killed,
+      partialReason: run.killed ? `file listing hit its ${run.killReason || 'budget'}` : null,
+      coverage: {
+        complete: !run.killed && errors === 0,
+        scanTruncated: run.killed,
+        errors,
+        displayTruncated,
+        observedCounts: true,
+        offsetFiles: offset,
+      },
+      counts: { matched: hits.length, shown: shown.length, observed: true },
       files: shown.map((f) => ({ path: f.abs, rel: f.rel, score: f.score, size: f.size, mtime: f.mtime ? Math.round(f.mtime) : null })),
-      truncated: hits.length > shown.length,
+      truncated: displayTruncated,
+      offset,
+      errors,
+      ...(run.killed ? { hints: ['file discovery was cut short; narrow --path/--include or raise --timeout'] } : errors ? { hints: ['some paths were unreadable; the file list may be incomplete'] } : {}),
     };
   }
-  const header = `smartgrep: ${hits.length} matching paths · ${(elapsedMs / 1000).toFixed(2)}s${hits.length > shown.length ? ` · ${shown.length} shown` : ''}`;
-  return [header, ...shown.map((f) => f.rel), hits.length > shown.length ? `… ${hits.length - shown.length} more (raise --max)` : '']
-    .filter(Boolean).join('\n');
+  const header = `smartgrep: ${hits.length} matching paths · ${(elapsedMs / 1000).toFixed(2)}s${run.killed ? ' · PARTIAL:file listing budget' : ''}${displayTruncated ? ` · ${shown.length} shown` : ''}`;
+  const lines = [header, ...shown.map((f) => f.rel)];
+  if (displayTruncated) lines.push(`… ${hits.length - shown.length} more (raise --max or --offset)`);
+  if (run.killed) lines.push('hint: file discovery was cut short; narrow --path/--include or raise --timeout');
+  if (errors) lines.push('hint: some paths were unreadable; the file list may be incomplete');
+  return lines.join('\n');
 }
 
 // ---------------------------------------------------------------------------
-// sym verb — definition lookup
+// Symbol index + sym verb
 // ---------------------------------------------------------------------------
+
+function indexPolicyHash(opts) {
+  const policy = {
+    version: VERSION,
+    root: opts.root,
+    indexMaxFileSize: opts.indexConfig ? opts.indexConfig.maxFileSize : 512 * 1024,
+    indexMaxFiles: opts.indexConfig ? opts.indexConfig.maxFiles : 20000,
+    hidden: !!opts.hidden,
+    noIgnore: !!opts.noIgnore,
+    follow: !!opts.follow,
+    excludes: opts.excludes || [],
+    configRoot: opts.configRoot || null,
+    denies: defaultDenyGlobs(),
+  };
+  return stableHash(JSON.stringify(policy));
+}
+
+async function listCodeFiles(opts, timeoutMs = opts.timeoutMs) {
+  // Code globs are positive includes and must precede safety denies inside
+  // buildCommonArgs; passing them as trailing rg argv would re-enable noise.
+  const listingOpts = { ...opts, includes: [...codeExtGlobs(), ...(opts.includes || [])] };
+  const result = await listFiles(listingOpts, { timeoutMs, maxBytes: 24 * 1024 * 1024 });
+  if (result.run.killed) {
+    throw new CliError(`symbol index file listing hit its ${result.run.killReason || 'budget'}; use a narrower --path`, 'ELISTING', 2);
+  }
+  if (result.run.code !== 0 && result.run.code !== 1) {
+    throw new CliError('symbol index file listing encountered unreadable paths; using live search', 'ELISTING', 2);
+  }
+  return result.paths.map((listed) => path.isAbsolute(listed) ? listed : path.resolve(opts.root, listed));
+}
+
+async function getSymbolIndex(opts, force = false, allowUnsaved = false) {
+  const { readIndex, verifyIndex, buildIndex, saveIndex } = await getSymbolIndexModule();
+  const indexConfig = opts.indexConfig || { enabled: true, maxFileSize: 512 * 1024, maxFiles: 20000 };
+  if (!indexConfig.enabled) return { ok: false, reason: 'disabled' };
+  const loaded = readIndex(opts.root);
+  const policyHash = indexPolicyHash(opts);
+  let existing = loaded.index;
+  if (existing && existing.policyHash !== policyHash) force = true;
+  const files = await listCodeFiles(opts);
+  if (existing && !force) {
+    const verification = verifyIndex({
+      root: opts.root,
+      files,
+      existing,
+      maxFileSize: indexConfig.maxFileSize,
+      maxFiles: indexConfig.maxFiles,
+    });
+    if (verification.fresh) {
+      return { ok: true, index: existing, built: false, recovered: !!loaded.error, stats: { reused: verification.unchangedFiles }, coverage: existing.coverage };
+    }
+  }
+  const built = buildIndex({
+    root: opts.root,
+    files,
+    existing,
+    maxFileSize: indexConfig.maxFileSize,
+    maxFiles: indexConfig.maxFiles,
+    timeoutMs: opts.timeoutMs,
+    force,
+  });
+  if (!built.ok) return { ok: false, reason: built.reason, stats: built.stats, recovered: !!loaded.error };
+  built.index.policyHash = policyHash;
+  let persisted = true;
+  try { saveIndex(opts.root, built.index); } catch (error) {
+    if (!allowUnsaved) throw error;
+    persisted = false;
+  }
+  return { ok: true, index: built.index, built: true, persisted, recovered: !!loaded.error, stats: built.stats, coverage: built.index.coverage };
+}
+
+function langMatcher(lang) {
+  const globs = lang ? langToGlobs(lang) : null;
+  if (!globs) return null;
+  const suffixes = globs.map((glob) => glob.replace(/^\*/, '').toLowerCase());
+  return (rel) => {
+    const base = path.basename(rel).toLowerCase();
+    return suffixes.some((suffix) => base.endsWith(suffix));
+  };
+}
+
+function symIndexResult(opts, matches, indexInfo, started, limit, truncated = false) {
+  const byFile = new Map();
+  for (const match of matches) {
+    let file = byFile.get(match.rel);
+    if (!file) {
+      file = { path: match.path, rel: normalizeSlashes(match.rel), symbols: [] };
+      byFile.set(match.rel, file);
+    }
+    file.symbols.push({ name: match.name, kind: match.kind, line: match.line, signature: match.sig || '' });
+  }
+  const files = Array.from(byFile.values());
+  const coverage = {
+    mode: 'symbol-index',
+    complete: !!(indexInfo.index.coverage && indexInfo.index.coverage.complete),
+    semantic: 'lexical-heuristic',
+    verification: 'metadata',
+    generation: indexInfo.index.updatedAt,
+    policyHash: indexInfo.index.policyHash || null,
+    indexedFiles: indexInfo.index.stats ? indexInfo.index.stats.indexed : Object.keys(indexInfo.index.files).length,
+    excludedFiles: indexInfo.index.coverage ? indexInfo.index.coverage.skipped : 0,
+    maxFileSize: indexInfo.index.coverage ? indexInfo.index.coverage.maxFileSize : null,
+    symbols: indexInfo.index.stats ? indexInfo.index.stats.symbols : null,
+    built: indexInfo.built,
+    persisted: indexInfo.persisted !== false,
+    recovered: indexInfo.recovered,
+  };
+  const elapsedMs = nowMs() - started;
+  const hints = matches.length === 0
+    ? ['no indexed definition candidates; verify absence with smartgrep search <symbol> --path <dir>']
+    : [];
+  if (opts.json) {
+    return {
+      ok: true,
+      version: VERSION,
+      verb: 'sym',
+      query: { symbol: opts.pattern, path: opts.path, regex: !!opts.regex, prefix: !!opts.prefix, kind: opts.kind || null, lang: opts.lang || null },
+      elapsedMs,
+      complete: coverage.complete,
+      coverage,
+      counts: { symbols: matches.length, files: files.length, observed: true },
+      files,
+      truncated,
+      hints,
+    };
+  }
+  const lines = [`smartgrep sym: ${matches.length} symbol(s) in ${files.length} file(s) · index ${indexInfo.built ? 'built' : 'warm'} · ${(elapsedMs / 1000).toFixed(2)}s`];
+  for (const file of files) {
+    for (const symbol of file.symbols) {
+      lines.push(sanitizeDisplay(`${symbol.name} (${symbol.kind}) — ${file.rel}:${symbol.line}${symbol.signature ? `  ${symbol.signature}` : ''}`));
+    }
+  }
+  if (truncated) lines.push('… more symbols may exist (raise --max)');
+  for (const hint of hints) lines.push(`hint: ${hint}`);
+  return lines.join('\n');
+}
 
 async function symVerb(opts) {
   const symbol = opts.pattern;
   if (!symbol) throw new CliError('missing symbol (smartgrep sym <symbol>)', 'EBADARG');
-  const langGlobs = opts.lang ? langToGlobs(opts.lang) : null;
-  if (opts.lang && !langGlobs) throw new CliError(`unknown --lang "${opts.lang}"`, 'EBADARG');
+  prepareTarget(opts);
+  if (opts.lang && !langToGlobs(opts.lang)) throw new CliError(`unknown --lang "${opts.lang}"`, 'EBADARG');
+  const started = nowMs();
+  const limit = opts.max || 50;
+  const queryOverrides = ['--include', '--exclude', '--hidden', '--no-ignore', '--follow', '--type']
+    .some((flag) => opts.explicit.has(flag));
+  const indexAllowed = opts.useIndex && !opts.pathIsFile && !queryOverrides && (!opts.indexConfig || opts.indexConfig.enabled);
+
+  if (indexAllowed) {
+    let info;
+    try { info = await getSymbolIndex(opts, opts.rebuildIndex, true); } catch (error) {
+      info = { ok: false, reason: error && error.code ? error.code : 'index-error' };
+    }
+    if (info.ok) {
+      const { lookupSymbols } = await getSymbolIndexModule();
+      const rawMatches = lookupSymbols(info.index, symbol, {
+        regex: !!opts.regex,
+        prefix: !!opts.prefix,
+        ignoreCase: !!opts.ignoreCase,
+        kind: opts.kind,
+        includeMatcher: langMatcher(opts.lang),
+        limit: limit + 1,
+      });
+      const truncated = rawMatches.length > limit;
+      const matches = rawMatches.slice(0, limit);
+      return symIndexResult(opts, matches, info, started, limit, truncated);
+    }
+    if (opts.kind) {
+      throw new CliError(`--kind requires a complete symbol index (index unavailable: ${info.reason}); remove --kind or use a narrower --path`, 'EINDEX_REQUIRED', 2);
+    }
+    opts._indexFallback = info.reason;
+  } else if (opts.kind) {
+    throw new CliError('--kind requires the symbol index; remove --no-index or query-specific filters', 'EINDEX_REQUIRED', 2);
+  }
+
   const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = opts.regex ? symbol : `\\b${escaped}\\b`;
+  const left = '(?:^|[^\\p{L}\\p{N}_$])';
+  const right = '(?:$|[^\\p{L}\\p{N}_$])';
+  const pattern = opts.regex ? symbol : opts.prefix ? `${left}${escaped}[\\p{L}\\p{N}_$]*` : `${left}${escaped}${right}`;
   const searchOpts = {
     ...opts,
     verb: 'search',
     pattern,
-    includes: [...(opts.includes || []), ...(langGlobs || codeExtGlobs())],
+    includes: [...(opts.includes || []), ...(langToGlobs(opts.lang) || codeExtGlobs())],
     mode: 'auto',
     context: opts.context != null ? opts.context : 0,
     maxPerFile: Math.min(opts.maxPerFile, 3),
+    maxFiles: limit,
     budget: Math.min(opts.budget, 4000),
   };
-  if (opts.regex) searchOpts.literal = false;
+  if (opts.regex || opts.prefix) searchOpts.literal = false;
   const result = await searchVerb(searchOpts);
+  const indexInfo = { used: false, reason: opts._indexFallback || (opts.useIndex ? 'query-specific filters' : 'disabled') };
+  if (opts.json && result && typeof result === 'object') {
+    return { ...result, verb: 'sym', index: indexInfo };
+  }
+  return `symbol: ${symbol}\nindex: fallback (${indexInfo.reason})\n${result}`;
+}
+
+// ---------------------------------------------------------------------------
+// plan / init verbs
+// ---------------------------------------------------------------------------
+
+async function planVerb(opts) {
+  prepareTarget(opts);
+  const started = nowMs();
+  const pattern = opts.pattern || '';
+  const { paths, run } = await listFiles(opts, {
+    timeoutMs: Math.min(opts.timeoutMs, 5000),
+    maxBytes: 8 * 1024 * 1024,
+  });
+  const tokens = patternTokens(pattern, !opts.regex && looksLiteral(pattern));
+  const plan = planScope({
+    root: opts.root,
+    query: pattern,
+    files: paths.map((listed) => path.isAbsolute(listed) ? listed : path.resolve(opts.root, listed)),
+    tokens,
+    statFile: (abs) => fs.statSync(abs),
+  });
+  const command = pattern
+    ? `smartgrep search ${shellQuote(pattern)} --path ${shellQuote(plan.recommendedPath)}`
+    : `smartgrep files <query> --path ${shellQuote(plan.recommendedPath)}`;
+  const confidence = plan.recommendedRel === '.' ? 'high' : /matches|marker/.test(plan.reason) ? 'high' : plan.alternatives.length ? 'medium' : 'low';
+  const errors = !run.killed && run.code !== 0 && run.code !== 1 ? 1 : 0;
+  const coverage = {
+    complete: !run.killed && errors === 0,
+    filesListed: paths.length,
+    contentReads: 0,
+    sizeKnown: !run.killed && plan.sizeKnown,
+    errors,
+  };
+  const result = {
+    ok: true,
+    version: VERSION,
+    verb: 'plan',
+    query: { pattern: pattern || null, path: opts.path },
+    elapsedMs: nowMs() - started,
+    recommendedPath: plan.recommendedPath,
+    recommendedRel: plan.recommendedRel,
+    reason: plan.reason,
+    command,
+    confidence,
+    estimatedFiles: plan.estimatedFiles,
+    estimatedBytes: plan.estimatedBytes,
+    alternatives: plan.alternatives,
+    warnings: plan.warnings,
+    coverage,
+  };
   if (opts.json) return result;
-  return `symbol: ${symbol}\n${result}`;
+  const lines = [
+    `smartgrep plan: ${plan.recommendedRel} · ${plan.estimatedFiles} files · ${humanBytes(plan.estimatedBytes)} · ${result.elapsedMs}ms`,
+    `reason: ${plan.reason}`,
+    `next: ${command}`,
+  ];
+  if (plan.alternatives.length) {
+    lines.push('alternatives:');
+    for (const alt of plan.alternatives) lines.push(`  ${alt.rel} — ${alt.estimatedFiles} files — ${alt.reason}`);
+  }
+  for (const warning of plan.warnings) lines.push(`warning: ${warning}`);
+  if (!coverage.complete) lines.push('warning: file listing was cut short; scope estimate is incomplete');
+  return lines.join('\n');
+}
+
+function initVerb(opts) {
+  prepareTarget(opts);
+  const result = initWorkspace(opts.root);
+  if (opts.json) return { ok: true, version: VERSION, verb: 'init', ...result };
+  return [
+    `smartgrep init: ${result.root}`,
+    ...result.created.map((file) => `created: ${file}`),
+    ...result.skipped.map((file) => `kept existing: ${file}`),
+  ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// index verb — status / build / update / verify (never overwrites config)
+// ---------------------------------------------------------------------------
+
+async function indexVerb(opts, sub) {
+  prepareTarget(opts);
+  const root = opts.root;
+  const { readIndex, summarizeIndex, verifyIndex, indexPath } = await getSymbolIndexModule();
+  const loaded = readIndex(root);
+  if (sub === 'status') {
+    const summary = summarizeIndex(loaded.index);
+    const report = {
+      ok: true,
+      version: VERSION,
+      verb: 'index',
+      action: 'status',
+      root,
+      configPath: opts.configPath || configPath(opts.configRoot || root),
+      indexPath: loaded.path,
+      index: summary,
+      error: loaded.error,
+      policyHash: indexPolicyHash(opts),
+      note: summary ? 'status is read-only; run index verify for SHA-256 verification' : 'no index yet; run index build',
+    };
+    if (opts.json) return report;
+    return Object.entries(report).map(([key, value]) => `${key}: ${typeof value === 'object' ? JSON.stringify(value) : value}`).join('\n');
+  }
+  if (sub === 'verify') {
+    const files = await listCodeFiles(opts);
+    const currentPolicyHash = indexPolicyHash(opts);
+    const policyMatch = loaded.index ? loaded.index.policyHash === currentPolicyHash : null;
+    const verification = verifyIndex({
+      root,
+      files,
+      existing: loaded.index,
+      maxFileSize: opts.indexConfig ? opts.indexConfig.maxFileSize : 512 * 1024,
+      maxFiles: opts.indexConfig ? opts.indexConfig.maxFiles : 20000,
+      hash: true,
+    });
+    if (policyMatch === false) {
+      verification.fresh = false;
+      verification.reason = 'policy-mismatch';
+    }
+    verification.policyMatch = policyMatch;
+    verification.policyHash = currentPolicyHash;
+    const report = { ok: true, version: VERSION, verb: 'index', action: 'verify', root, verification };
+    if (opts.json) return report;
+    return [
+      `smartgrep index verify: ${verification.fresh ? 'FRESH' : 'STALE'}`,
+      `new=${verification.newFiles.length} changed=${verification.changedFiles.length} deleted=${verification.deletedFiles.length} unchanged=${verification.unchangedFiles}`,
+      `verification: ${verification.verification}`,
+    ].join('\n');
+  }
+  if (sub === 'build' || sub === 'update') {
+    const info = await getSymbolIndex(opts, sub === 'build');
+    const report = {
+      ok: info.ok,
+      version: VERSION,
+      verb: 'index',
+      action: sub,
+      root,
+      reason: info.ok ? null : info.reason,
+      index: info.ok ? summarizeIndex(info.index) : null,
+      stats: info.stats || null,
+      indexPath: indexPath(root),
+      recovered: info.recovered || false,
+    };
+    if (opts.json) return report;
+    if (!info.ok) throw new CliError(`symbol index ${sub} failed: ${info.reason}`, 'EINDEX', 2);
+    return [
+      `smartgrep index ${sub}: ${report.index.files} files / ${report.index.symbols} symbols`,
+      `written: ${report.indexPath}`,
+      `coverage: ${JSON.stringify(report.index.coverage)}`,
+    ].join('\n');
+  }
+  throw new CliError(`unknown index action "${sub}" (status|build|update|verify)`, 'EBADARG');
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,6 +2031,7 @@ async function symVerb(opts) {
 // ---------------------------------------------------------------------------
 
 async function doctorVerb(opts) {
+  prepareTarget(opts);
   const lines = [];
   lines.push(`smartgrep ${VERSION} · node ${process.version} · ${os.platform()} ${os.arch()} · ${os.cpus().length} cpus`);
   try {
@@ -1440,16 +2040,16 @@ async function doctorVerb(opts) {
   } catch (error) {
     lines.push(`ripgrep: NOT FOUND — ${error.message}`);
   }
-  const cwd = process.cwd();
+  const cwd = opts.root;
   lines.push(`cwd: ${cwd}`);
   const marker = hasProjectMarker(cwd);
   lines.push(`workspace kind: ${marker ? `project (marker: ${marker})` : 'meta workspace (many sub-projects; pass --path <subdir> for speed)'}`);
 
   const started = nowMs();
-  const listingArgs = [...buildCommonArgs({ ...opts, root: cwd, includes: [], excludes: [] }), '--files', '--', cwd];
-  const run = await runRg(listingArgs, { timeoutMs: 20000, maxStdoutBytes: 24 * 1024 * 1024, cwd });
+  const listingArgs = [...buildCommonArgs({ ...opts, root: cwd, includes: [], excludes: [] }), '--files', '--null', '--', opts.searchTarget];
+  const run = await runRg(listingArgs, { timeoutMs: 20000, maxStdoutBytes: 24 * 1024 * 1024, cwd, separator: '\0' });
   const listingMs = nowMs() - started;
-  const paths = run.stdout.split('\n').filter(Boolean);
+  const paths = run.stdout.split('\0').filter(Boolean);
   const skipExt = new Set(BINARY_EXT);
   let textFiles = 0;
   let textBytes = 0;
@@ -1489,45 +2089,39 @@ async function doctorVerb(opts) {
     ? `.smartgrep/ignore: present (${ignoreFile})`
     : '.smartgrep/ignore: absent — create it to exclude workspace-specific data dirs (one glob per line)');
   lines.push('recommendation: path hunts are 10-100x cheaper with `smartgrep files <name>` than content search.');
+  lines.push(`config: ${opts.configPath || 'defaults (run smartgrep init to create .smartgrep/config.json)'}`);
+  const { readIndex, summarizeIndex } = await getSymbolIndexModule();
+  const idx = readIndex(cwd);
+  const idxSummary = idx.index ? summarizeIndex(idx.index) : null;
+  lines.push(`symbol index: ${idxSummary ? `${idxSummary.files} files / ${idxSummary.symbols} symbols (${idx.index.updatedAt})` : idx.error ? `error: ${idx.error}` : 'absent (smartgrep sym builds it automatically)'}`);
+  lines.push('planner: smartgrep plan <query> recommends a sub-project before content search.');
   return lines.join('\n');
-}
-
-// ---------------------------------------------------------------------------
-// index verb (config introspection; a content index is deliberately NOT built)
-// ---------------------------------------------------------------------------
-
-function indexVerb(opts, sub) {
-  const root = opts.path;
-  const ignoreFile = path.join(root, '.smartgrep', 'ignore');
-  const report = {
-    version: VERSION,
-    root,
-    projectMarker: hasProjectMarker(root),
-    strategy: 'single streamed ripgrep pass, killed at candidate/byte/time budget, ranked, then token-budgeted',
-    searchLimits: DEFAULT_LIMITS,
-    thoroughLimits: THOROUGH_LIMITS,
-    defaultDeny: { dirs: NOISE_DIRS.length, extensions: BINARY_EXT.length, lockfiles: LOCKFILES.length },
-    ignoreFile: fs.existsSync(ignoreFile) ? ignoreFile : null,
-    note: 'smartgrep ranks + budgets instead of maintaining a content index: an index needs a lifecycle, costs a full read to build, and fails silently when stale. See docs/DESIGN.md for the index trade-off analysis.',
-  };
-  if (sub === 'build') {
-    ensureDir(path.join(root, '.smartgrep'));
-    const target = path.join(root, '.smartgrep', 'config.json');
-    fs.writeFileSync(target, `${JSON.stringify({ version: VERSION, createdAt: new Date().toISOString() }, null, 2)}\n`);
-    report.wrote = target;
-  }
-  if (opts.json) return report;
-  return Object.entries(report).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n');
 }
 
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
+function workspaceRootForPath(target) {
+  try {
+    const st = fs.statSync(target);
+    return st.isFile() ? path.dirname(target) : target;
+  } catch {
+    return target;
+  }
+}
+
 async function main(argv) {
   const opts = parseArgs(argv);
   if (opts.version || opts.verb === 'version') return `${VERSION}\n`;
   if (opts.help || opts.verb === 'help' || argv.length === 0) return USAGE;
+
+  const loaded = discoverWorkspaceConfig(workspaceRootForPath(opts.path));
+  applyWorkspaceConfig(opts, loaded);
+  opts.configPath = loaded.path;
+
+  if (opts.verb === 'init') return initVerb(opts);
+  if (opts.verb === 'plan') return planVerb(opts);
   if (opts.verb === 'files') return filesVerb(opts);
   if (opts.verb === 'sym') return symVerb(opts);
   if (opts.verb === 'doctor') return doctorVerb(opts);
@@ -1539,14 +2133,14 @@ main(process.argv.slice(2))
   .then((output) => {
     if (typeof output === 'string') process.stdout.write(`${output.replace(/\n+$/, '')}\n`);
     else if (output != null) process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
-    process.exitCode = 0;
+    if (!process.exitCode) process.exitCode = 0;
   })
   .catch((error) => {
     const exitCode = error && error.exitCode ? error.exitCode : 2;
     const payload = {
       ok: false,
       error: { code: (error && error.code) || 'EUNKNOWN', message: (error && error.message) || String(error) },
-      hint: error && error.code === 'EINVALIDPATTERN' ? 'fix the pattern, or pass -F/--literal for plain text' : undefined,
+      hint: error && error.code === 'EINVALIDPATTERN' ? 'fix the pattern, or pass -F/--literal for plain text' : error && error.code === 'EINVALIDTYPE' ? 'use a valid ripgrep file type (rg --type-list)' : undefined,
     };
     if (process.argv.includes('--json')) process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     else process.stderr.write(`smartgrep: ${payload.error.message}\n${process.env.SMARTGREP_DEBUG && error && error.stack ? error.stack + '\n' : ''}`);

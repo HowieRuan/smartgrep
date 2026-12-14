@@ -10,11 +10,11 @@ Everything below is copy-paste ready.
 
 ### English (recommended for the public repo)
 
-> Agent-first code search over ripgrep: default noise excludes, one streamed pass with honest partial results, relevance ranking and a token budget. Ships as a zero-dependency CLI + an agent skill. 面向 AI agent 的代码搜索：砍空间、流式预算、排序输出。
+> Planned, provenance-first code search over ripgrep: scope planner, incremental symbol index, explainable ranking, honest coverage and token budgets. Zero-dependency CLI + bilingual agent skill. 面向 AI agent 的代码搜索：查询规划、增量符号索引、可解释排序、诚实覆盖报告。
 
 ### 中文
 
-> 面向 AI agent 的代码/文本搜索（ripgrep 之上）：默认排除噪声目录、单次流式扫描且诚实标注部分结果、按相关性排序、卡 token 预算。零依赖 CLI + agent skill。
+> 面向 AI agent 的代码/文本搜索（ripgrep 之上）：查询规划、增量符号索引、可解释排序、诚实覆盖报告、token 预算。零依赖 CLI + 双语 agent skill。
 
 ### 极简版（≤ 120 字符）
 
@@ -36,6 +36,8 @@ cli
 developer-tools
 agent-skill
 claude-code
+query-planner
+symbol-index
 search
 ```
 
@@ -53,11 +55,12 @@ search
 
 ```bash
 gh repo edit HowieRuan/smartgrep \
-  --description "Agent-first code search over ripgrep: default noise excludes, one streamed pass with honest partial results, relevance ranking and a token budget. Zero-dependency CLI + agent skill. 面向 AI agent 的代码搜索。" \
+  --description "Planned, provenance-first code search over ripgrep: scope planner, incremental symbol index, explainable ranking, honest coverage and token budgets. Zero-dependency CLI + bilingual agent skill. 面向 AI agent 的代码搜索。" \
   --add-topic agent --add-topic ai-agent --add-topic code-search \
   --add-topic ripgrep --add-topic grep --add-topic llm \
   --add-topic coding-agent --add-topic cli --add-topic developer-tools \
-  --add-topic agent-skill --add-topic claude-code --add-topic search
+  --add-topic agent-skill --add-topic claude-code --add-topic query-planner \
+  --add-topic symbol-index --add-topic search
 ```
 
 ### Option C — REST API
@@ -68,8 +71,8 @@ curl -X PATCH \
   -H "Accept: application/vnd.github+json" \
   https://api.github.com/repos/HowieRuan/smartgrep \
   -d '{
-    "description": "Agent-first code search over ripgrep: default noise excludes, one streamed pass with honest partial results, relevance ranking and a token budget. Zero-dependency CLI + agent skill.",
-    "topics": ["agent","ai-agent","code-search","ripgrep","grep","llm","coding-agent","cli","developer-tools","agent-skill","claude-code","search"]
+    "description": "Planned, provenance-first code search over ripgrep: scope planner, incremental symbol index, explainable ranking, honest coverage and token budgets. Zero-dependency CLI + bilingual agent skill.",
+    "topics": ["agent","ai-agent","code-search","ripgrep","grep","llm","coding-agent","cli","developer-tools","agent-skill","claude-code","query-planner","symbol-index","search"]
   }'
 ```
 
